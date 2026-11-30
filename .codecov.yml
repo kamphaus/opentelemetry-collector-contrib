@@ -49,6 +49,10 @@ component_management:
     name: confmap_provider_secretsmanagerprovider
     paths:
     - confmap/provider/secretsmanagerprovider/**
+  - component_id: connector_cicdevents
+    name: connector_cicdevents
+    paths:
+    - connector/cicdeventsconnector/**
   - component_id: connector_count
     name: connector_count
     paths:

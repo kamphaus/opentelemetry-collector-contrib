@@ -19,6 +19,8 @@ confmap/provider/aesprovider
 confmap/provider/googlesecretmanagerprovider
 confmap/provider/s3provider
 confmap/provider/secretsmanagerprovider
+extension/storage
+connector/cicdeventsconnector
 internal/coreinternal
 pkg/ottl
 pkg/ottl/contexts/xprofile
@@ -188,7 +190,6 @@ extension/sigv4authextension
 extension/solarwindsapmsettingsextension
 extension/storage/dbstorage
 extension/storage/filestorage
-extension/storage
 extension/storage/redisstorageextension
 extension/tailstorage/pebbletailstorageextension
 extension/tailstorage/pebbletailstorageextension/integrationtest
