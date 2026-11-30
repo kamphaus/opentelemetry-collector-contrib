@@ -75,10 +75,17 @@ func runE2E(t *testing.T, name string, records []plog.Logs) {
 	}
 	c.at(t, e2eFeedTime, cfg.EndedGracePeriod)
 	c.at(t, e2eFeedTime, cfg.AbandonedTimeout)
+	assertGolden(t, name, c.sink.AllTraces())
+}
 
+// assertGolden compares the spans of tds to the case's expected.yaml.
+func assertGolden(t *testing.T, name string, tds []ptrace.Traces) {
+	t.Helper()
 	got := ptrace.NewTraces()
-	for _, td := range c.sink.AllTraces() {
-		td.ResourceSpans().MoveAndAppendTo(got.ResourceSpans())
+	for _, td := range tds {
+		cp := ptrace.NewTraces()
+		td.CopyTo(cp)
+		cp.ResourceSpans().MoveAndAppendTo(got.ResourceSpans())
 	}
 	want, err := golden.ReadTraces(filepath.Join("testdata", "e2e", name, "expected.yaml"))
 	require.NoError(t, err)
@@ -127,4 +134,39 @@ func TestGoldenShuffledAndReplayed(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestGoldenRestartMidSpan feeds restart_example's events up to t2 to one
+// connector instance, shuts it down, and feeds t9 to a new instance on the
+// same storage: the span is complete and emitted once.
+func TestGoldenRestartMidSpan(t *testing.T) {
+	const name = "restart_example"
+	records := readRecords(t, name)
+	require.Len(t, records, 4)
+	cfg := testConfig()
+	st := newTestStorage()
+
+	first := newTestConnector(t, cfg, st)
+	first.clock.Set(e2eFeedTime)
+	for _, ld := range records[:3] {
+		require.NoError(t, first.ConsumeLogs(t.Context(), ld))
+	}
+	first.at(t, e2eFeedTime, 0)
+	require.NoError(t, first.Shutdown(t.Context()))
+	assert.Equal(t, 0, first.sink.SpanCount())
+
+	second := newTestConnector(t, cfg, st)
+	// The span's state was loaded from storage: t9 completes it.
+	require.Len(t, second.entries, 1)
+	for _, e := range second.entries {
+		require.NotNil(t, e.Record)
+		assert.True(t, e.Record.StartKnown, "t0 was merged by the first instance")
+		assert.False(t, e.Record.HasEnded())
+	}
+	second.clock.Set(e2eFeedTime)
+	require.NoError(t, second.ConsumeLogs(t.Context(), records[3]))
+	second.at(t, e2eFeedTime, cfg.EndedGracePeriod)
+	second.at(t, e2eFeedTime, cfg.AbandonedTimeout)
+	assert.Equal(t, 1, second.sink.SpanCount())
+	assertGolden(t, name, second.sink.AllTraces())
 }
