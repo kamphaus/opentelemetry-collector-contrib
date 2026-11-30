@@ -72,6 +72,12 @@ func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 // tombstones, the abandon times of newly abandoned records, and the removal of
 // expired tombstones and undecodable keys in one storage commit.
 //
+// c.mu is released during ConsumeTraces, so that a slow downstream doesn't
+// block ConsumeLogs. Only the emitter goroutine calls tick, so ticks never
+// overlap. Events merged into a span while it is in flight are not part of
+// the emitted span: on acceptance it is tombstoned whatever its record
+// became, and later events are dropped as late.
+//
 // If the commit fails, the records and tombstones are left as before it, so
 // spans accepted downstream may be emitted again (at-least-once), and every
 // emitted key gets a retry backoff so that a storage outage doesn't resend
@@ -80,54 +86,58 @@ func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 // isn't kept either, so the abandoned end time of that span may move to a
 // later tick.
 func (c *cicdConnector) tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := c.now()
+	b, ok := c.collectDue(now)
+	if !ok {
+		return
+	}
+	var accepted bool
+	if len(b.due) > 0 {
+		accepted = c.emit(ctx, b)
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.store == nil {
 		return
 	}
-
-	now := c.now()
 	puts := map[string]store.Entry{}
-	var deletes []string
-	for _, k := range c.skipped {
-		// A key that ConsumeLogs rewrote holds a live entry: never delete it.
-		if _, live := c.entries[k]; !live {
-			deletes = append(deletes, k)
+	var retries map[string]retryState
+	if accepted {
+		for _, k := range b.due {
+			puts[k] = store.Entry{Tombstone: &state.Tombstone{EmittedAt: now, Deadline: now.Add(c.cfg.EmittedRetention)}}
 		}
-	}
-	var due []string
-	for k, e := range c.entries {
-		switch {
-		case e.Tombstone != nil:
-			if !now.Before(e.Tombstone.Deadline) {
-				deletes = append(deletes, k)
-			}
-		case e.Record != nil:
-			if r, ok := c.retries[k]; ok && now.Before(r.next) {
-				continue
-			}
-			rec, ok := c.dueRecord(e.Record, now)
-			if !ok {
-				continue
-			}
-			if rec != e.Record {
+	} else {
+		retries = make(map[string]retryState, len(b.due))
+		for _, k := range b.due {
+			retries[k] = c.nextRetry(k, now)
+		}
+		// Keep the abandon times so that the retries emit the same end time,
+		// applied to the current records so that the events ConsumeLogs merged
+		// meanwhile are kept. A record that ended meanwhile is no longer
+		// abandoned.
+		for k, at := range b.abandoned {
+			if cur := c.entries[k].Record; cur != nil && !cur.HasEnded() && cur.AbandonedAt.IsZero() {
+				rec := cur.Clone()
+				rec.AbandonedAt = at
 				puts[k] = store.Entry{Record: rec}
 			}
-			due = append(due, k)
 		}
 	}
-	slices.Sort(due)
-	slices.Sort(deletes)
-
-	retries := c.emit(ctx, now, due, puts)
+	deletes := c.collectDeletes(now)
 
 	if len(puts) > 0 || len(deletes) > 0 {
-		if err := c.store.Commit(ctx, puts, deletes); err != nil {
+		// The commit must not be skipped once Shutdown cancels ctx, e.g.
+		// during ConsumeTraces: Shutdown waits for it before closing storage.
+		if err := c.store.Commit(context.WithoutCancel(ctx), puts, deletes); err != nil {
 			c.tb.ConnectorCicdeventsStorageErrors.Add(ctx, 1)
 			c.logger.Error("failed to persist emitted span state", zap.Error(err))
-			if retries == nil {
+			if accepted {
 				// The spans were accepted or permanently rejected downstream.
-				for _, k := range due {
+				for _, k := range b.due {
 					c.retries[k] = c.nextRetry(k, now)
 				}
 			}
@@ -154,52 +164,103 @@ func (c *cicdConnector) tick(ctx context.Context) {
 	}
 }
 
-// emit sends the spans of the due keys in one ConsumeTraces call. On success
-// or a permanent error, it puts their tombstones into puts. On another error,
-// it returns their new retry state.
-func (c *cicdConnector) emit(ctx context.Context, now time.Time, due []string, puts map[string]store.Entry) map[string]retryState {
-	if len(due) == 0 {
-		return nil
+// batch holds the spans of one tick, built under c.mu and emitted without it.
+type batch struct {
+	// due holds the sorted keys of the spans in td.
+	due []string
+	// abandoned holds the abandon time of each due record that was declared
+	// abandoned by this tick.
+	abandoned map[string]time.Time
+	td        ptrace.Traces
+	// fx holds the telemetry applied once td is accepted.
+	fx effects
+}
+
+// collectDue builds the spans due at now. ok is false when the connector
+// isn't started.
+func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store == nil {
+		return batch{}, false
 	}
-	var fx effects
-	td := ptrace.NewTraces()
-	g := grouper{td: td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
-	for _, k := range due {
-		rec := c.record(puts, k)
+	recs := map[string]*state.Record{}
+	b.abandoned = map[string]time.Time{}
+	for k, e := range c.entries {
+		if e.Record == nil {
+			continue
+		}
+		if r, ok := c.retries[k]; ok && now.Before(r.next) {
+			continue
+		}
+		rec, ok := c.dueRecord(e.Record, now)
+		if !ok {
+			continue
+		}
+		if rec != e.Record {
+			b.abandoned[k] = rec.AbandonedAt
+		}
+		recs[k] = rec
+		b.due = append(b.due, k)
+	}
+	slices.Sort(b.due)
+
+	b.td = ptrace.NewTraces()
+	g := grouper{td: b.td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
+	for _, k := range b.due {
+		rec := recs[k]
 		rs, fallback, inconsistencies := rec.BuildSpan(c.cfg.AbandonedTimeout)
 		g.add(rs)
 		outcome := outcomeAbandoned
 		if rec.HasEnded() {
 			outcome = outcomeEnded
 		}
-		fx.count(c.tb.ConnectorCicdeventsSpansEmitted, attribute.String("outcome", outcome))
+		b.fx.count(c.tb.ConnectorCicdeventsSpansEmitted, attribute.String("outcome", outcome))
 		if fallback {
-			fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
+			b.fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
 		}
 		for _, f := range inconsistencies {
-			fx.count(c.tb.ConnectorCicdeventsInconsistencies, attribute.String("field", f))
+			b.fx.count(c.tb.ConnectorCicdeventsInconsistencies, attribute.String("field", f))
 		}
 	}
+	return b, true
+}
 
-	err := c.next.ConsumeTraces(ctx, td)
+// collectDeletes returns the sorted keys to remove at now: expired
+// tombstones, and undecodable keys that ConsumeLogs didn't rewrite.
+func (c *cicdConnector) collectDeletes(now time.Time) []string {
+	var deletes []string
+	for _, k := range c.skipped {
+		// A key that ConsumeLogs rewrote holds a live entry: never delete it.
+		if _, live := c.entries[k]; !live {
+			deletes = append(deletes, k)
+		}
+	}
+	for k, e := range c.entries {
+		if e.Tombstone != nil && !now.Before(e.Tombstone.Deadline) {
+			deletes = append(deletes, k)
+		}
+	}
+	slices.Sort(deletes)
+	return deletes
+}
+
+// emit sends the spans of b in one ConsumeTraces call, without holding c.mu.
+// accepted is true on success or a permanent error, when the spans must not
+// be sent again.
+func (c *cicdConnector) emit(ctx context.Context, b batch) (accepted bool) {
+	err := c.next.ConsumeTraces(ctx, b.td)
 	switch {
 	case err == nil:
-		fx.apply(ctx, c.logger)
+		b.fx.apply(ctx, c.logger)
 	case consumererror.IsPermanent(err):
-		c.logger.Error("dropped spans rejected by the next consumer", zap.Int("spans", len(due)), zap.Error(err))
+		c.logger.Error("dropped spans rejected by the next consumer", zap.Int("spans", len(b.due)), zap.Error(err))
 	default:
-		retries := make(map[string]retryState, len(due))
-		for _, k := range due {
-			retries[k] = c.nextRetry(k, now)
-		}
-		c.tb.ConnectorCicdeventsEmitRetries.Add(ctx, int64(len(due)))
-		c.logger.Warn("failed to emit spans, will retry", zap.Int("spans", len(due)), zap.Error(err))
-		return retries
+		c.tb.ConnectorCicdeventsEmitRetries.Add(ctx, int64(len(b.due)))
+		c.logger.Warn("failed to emit spans, will retry", zap.Int("spans", len(b.due)), zap.Error(err))
+		return false
 	}
-	for _, k := range due {
-		puts[k] = store.Entry{Tombstone: &state.Tombstone{EmittedAt: now, Deadline: now.Add(c.cfg.EmittedRetention)}}
-	}
-	return nil
+	return true
 }
 
 // nextRetry returns the retry state of key after one more failed attempt at now.
@@ -226,15 +287,6 @@ func (c *cicdConnector) dueRecord(rec *state.Record, now time.Time) (*state.Reco
 	rec = rec.Clone()
 	rec.AbandonedAt = now
 	return rec, true
-}
-
-// record returns the working record of key: from puts if tick changed it,
-// else the committed one.
-func (c *cicdConnector) record(puts map[string]store.Entry, key string) *state.Record {
-	if e, ok := puts[key]; ok {
-		return e.Record
-	}
-	return c.entries[key].Record
 }
 
 type resourceKey struct {

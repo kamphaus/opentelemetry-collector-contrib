@@ -128,6 +128,9 @@ type testSink struct {
 	calls int
 	// block makes every call wait until its context is done.
 	block bool
+	// gate, if not nil, makes every call wait until it is closed or the
+	// context is done.
+	gate chan struct{}
 }
 
 func (s *testSink) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
@@ -137,6 +140,15 @@ func (s *testSink) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 		s.mu.Unlock()
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	if gate := s.gate; gate != nil {
+		s.mu.Unlock()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		s.mu.Lock()
 	}
 	var err error
 	if len(s.errs) > 0 {
@@ -159,6 +171,20 @@ func (s *testSink) setBlock(b bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.block = b
+}
+
+// hold makes the next calls wait until the returned function is called.
+func (s *testSink) hold() (release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gate := make(chan struct{})
+	s.gate = gate
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		s.gate = nil
+		s.mu.Unlock()
+		close(gate)
+	})
 }
 
 func (s *testSink) callCount() int {

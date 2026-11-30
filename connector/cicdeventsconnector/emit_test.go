@@ -512,3 +512,101 @@ func TestShutdownCancelsBlockedEmit(t *testing.T) {
 	}
 	require.NotNil(t, c.entries[spanKey(1)].Record, "a canceled emission is retried later")
 }
+
+func TestConsumeLogsNotBlockedByEmit(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, started(1), ended(1), started(2))
+	release := c.sink.hold()
+	t.Cleanup(release)
+
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		c.at(t, t0, 5*time.Second)
+	}()
+	require.Eventually(t, func() bool { return c.sink.callCount() == 1 }, 10*time.Second, time.Millisecond)
+
+	consumed := make(chan error, 1)
+	go func() {
+		consumed <- c.ConsumeLogs(t.Context(), logsOf(t, progress(2), progress(1)))
+	}()
+	select {
+	case err := <-consumed:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ConsumeLogs blocked on the downstream")
+	}
+	select {
+	case <-tickDone:
+		t.Fatal("tick returned before the downstream accepted the spans")
+	default:
+	}
+
+	release()
+	<-tickDone
+	assert.Equal(t, 1, c.sink.SpanCount())
+	require.NotNil(t, c.entries[spanKey(1)].Tombstone, "the in-flight span is tombstoned")
+	rec := c.entries[spanKey(2)].Record
+	require.NotNil(t, rec, "the other span stays open")
+	assert.Equal(t, t0.Add(5*time.Second), rec.LastSeen)
+	assert.Empty(t, c.retries)
+	metadatatest.AssertEqualConnectorCicdeventsOpenSpans(t, c.tt, []metricdata.DataPoint[int64]{dp(1)}, metricdatatest.IgnoreTimestamp())
+
+	c.consume(t, progress(1))
+	metadatatest.AssertEqualConnectorCicdeventsEventsDropped(t, c.tt, []metricdata.DataPoint[int64]{
+		dp(1, attribute.String("reason", "late")),
+	}, metricdatatest.IgnoreTimestamp())
+}
+
+func TestFailedEmitKeepsEventsMergedInFlight(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, started(1))
+	c.sink.failNext(errDownstream)
+	release := c.sink.hold()
+	t.Cleanup(release)
+
+	abandonAt := t0.Add(c.cfg.AbandonedTimeout)
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		c.at(t, abandonAt, 0)
+	}()
+	require.Eventually(t, func() bool { return c.sink.callCount() == 1 }, 10*time.Second, time.Millisecond)
+	c.consume(t, lr{name: lifecycle.EventTaskProgress, span: 1, ts: 150, attrs: map[string]any{"k": "v"}})
+	release()
+	<-tickDone
+
+	rec := c.entries[spanKey(1)].Record
+	require.NotNil(t, rec)
+	assert.Equal(t, abandonAt, rec.AbandonedAt, "the abandon time is kept for the retry")
+	v, ok := rec.Draft.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("k")
+	require.True(t, ok, "the event merged in flight is kept")
+	assert.Equal(t, "v", v.Str())
+	require.Contains(t, c.retries, spanKey(1))
+}
+
+func TestEndedInFlightAfterFailedAbandonedEmit(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, started(1))
+	c.sink.failNext(errDownstream)
+	release := c.sink.hold()
+	t.Cleanup(release)
+
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		c.at(t, t0, c.cfg.AbandonedTimeout)
+	}()
+	require.Eventually(t, func() bool { return c.sink.callCount() == 1 }, 10*time.Second, time.Millisecond)
+	c.consume(t, ended(1))
+	release()
+	<-tickDone
+
+	rec := c.entries[spanKey(1)].Record
+	require.NotNil(t, rec)
+	assert.True(t, rec.HasEnded())
+	assert.True(t, rec.AbandonedAt.IsZero(), "a span that ended in flight is not abandoned")
+}
