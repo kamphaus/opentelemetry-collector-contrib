@@ -83,9 +83,6 @@ func TestParseFullStarted(t *testing.T) {
 	assert.Equal(t, "k=v", ev.TraceState)
 	assert.True(t, ev.HasStartTime)
 	assert.Equal(t, pcommon.Timestamp(5), ev.StartTime)
-	assert.True(t, ev.HasStatus)
-	assert.Equal(t, ptrace.StatusCodeError, ev.StatusCode)
-	assert.Equal(t, "boom", ev.StatusDescription)
 	assert.Equal(t, 1, ev.Attributes.Len())
 	v, found := ev.Attributes.Get("cicd.pipeline.result")
 	require.True(t, found)
@@ -124,7 +121,6 @@ func TestParseHeartbeat(t *testing.T) {
 	assert.False(t, ev.HasParent)
 	assert.False(t, ev.HasTraceState)
 	assert.False(t, ev.HasStartTime)
-	assert.False(t, ev.HasStatus)
 	assert.Equal(t, OriginUnknown, ev.ParentOrigin)
 	assert.Equal(t, 0, ev.Attributes.Len())
 }
@@ -238,7 +234,10 @@ func TestParseInvalidFields(t *testing.T) {
 			name:   "status code",
 			mutate: func(a pcommon.Map) { a.PutStr(AttrStatusCode, "FOO") },
 			key:    AttrStatusCode,
-			check:  func(t *testing.T, ev Event) { assert.False(t, ev.HasStatus) },
+			check: func(t *testing.T, ev Event) {
+				_, found := ev.Attributes.Get(AttrStatusCode)
+				assert.False(t, found)
+			},
 		},
 		{
 			name:   "origin",
@@ -286,9 +285,7 @@ func TestParseValidValues(t *testing.T) {
 	ev, _, invalid, err := parse(t, lr, 0)
 	require.NoError(t, err)
 	assert.Empty(t, invalid)
-	assert.True(t, ev.HasStatus)
-	assert.Equal(t, ptrace.StatusCodeOk, ev.StatusCode)
-	assert.Equal(t, "d", ev.StatusDescription)
+	assert.Equal(t, 0, ev.Attributes.Len(), "status keys are not span attributes")
 	assert.Equal(t, OriginNone, ev.ParentOrigin)
 
 	lr = newRecord(EventTaskStarted, func(lr plog.LogRecord) { lr.Attributes().PutStr(AttrSpanParentOrigin, "local") })

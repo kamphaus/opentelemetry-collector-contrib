@@ -89,10 +89,6 @@ type Event struct {
 	StartTime    pcommon.Timestamp
 	HasStartTime bool
 
-	StatusCode        ptrace.StatusCode
-	StatusDescription string
-	HasStatus         bool
-
 	// Attributes holds span attributes only, with special keys removed.
 	Attributes pcommon.Map
 
@@ -149,6 +145,10 @@ func eventName(lr plog.LogRecord) string {
 // Parse converts a log record into a lifecycle Event. ok is false, with a nil
 // error, when the record is not a lifecycle event. Unusable special attributes
 // are reported in invalid and otherwise ignored.
+//
+// The event timestamp is the record's Timestamp, else its ObservedTimestamp,
+// else received. In the last case a resent event gets a new timestamp, so
+// receiving it again isn't idempotent.
 func Parse(res pcommon.Resource, resURL string, scope pcommon.InstrumentationScope, scopeURL string, lr plog.LogRecord, received pcommon.Timestamp) (ev Event, ok bool, invalid []InvalidField, err error) {
 	kind, isLifecycle := eventKinds[eventName(lr)]
 	if !isLifecycle {
@@ -184,10 +184,9 @@ func Parse(res pcommon.Resource, resURL string, scope pcommon.InstrumentationSco
 
 	bad := func(key, reason string) { invalid = append(invalid, InvalidField{Key: key, Reason: reason}) }
 
-	var statusSet bool
 	lr.Attributes().Range(func(k string, v pcommon.Value) bool {
 		switch k {
-		case AttrEventName, AttrPipelineRunState:
+		case AttrEventName, AttrPipelineRunState, AttrStatusDescription:
 		case AttrSpanName:
 			if v.Type() != pcommon.ValueTypeStr {
 				bad(k, "not a string")
@@ -230,21 +229,15 @@ func Parse(res pcommon.Resource, resURL string, scope pcommon.InstrumentationSco
 				bad(k, "not one of none, local, remote")
 			}
 		case AttrStatusCode:
-			switch v.AsString() {
-			case "OK":
-				ev.StatusCode, statusSet = ptrace.StatusCodeOk, true
-			case "ERROR":
-				ev.StatusCode, statusSet = ptrace.StatusCodeError, true
-			default:
+			// The span status is derived from the merged ended record, see
+			// state.Record.Merge; only an unusable value is reported here.
+			if s := v.AsString(); s != "OK" && s != "ERROR" {
 				bad(k, "not one of OK, ERROR")
 			}
-		case AttrStatusDescription:
-			ev.StatusDescription = v.AsString()
 		default:
 			v.CopyTo(ev.Attributes.PutEmpty(k))
 		}
 		return true
 	})
-	ev.HasStatus = statusSet
 	return ev, true, invalid, nil
 }

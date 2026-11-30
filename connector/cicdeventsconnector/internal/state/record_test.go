@@ -172,7 +172,7 @@ func TestMergeRestartExample(t *testing.T) {
 		Attributes().AsRaw()["error.type"])
 
 	for i, res := range results {
-		assert.Equal(t, MergeResult{FirstEnded: i == 3}, res, "event %d", i)
+		assert.Equal(t, MergeResult{}, res, "event %d", i)
 	}
 }
 
@@ -180,7 +180,7 @@ func TestMergeEndedOnly(t *testing.T) {
 	full, _ := merge(t, restartSeq, 1)
 	only, results := merge(t, endedOnlySeq, 1)
 	require.NoError(t, ptracetest.CompareTraces(full.Draft, only.Draft))
-	assert.Equal(t, []MergeResult{{FirstEnded: true}}, results)
+	assert.Equal(t, []MergeResult{{}}, results)
 	assert.True(t, only.StartKnown)
 }
 

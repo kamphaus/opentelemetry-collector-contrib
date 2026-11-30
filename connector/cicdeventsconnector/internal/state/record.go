@@ -80,8 +80,6 @@ type Record struct {
 
 // MergeResult reports what merging an event did.
 type MergeResult struct {
-	// FirstEnded is true when the event was the span's first ended event.
-	FirstEnded bool
 	// ConflictingEnded is true when the event was an ended event differing
 	// from the first one; it was ignored.
 	ConflictingEnded bool
@@ -130,8 +128,9 @@ func (r *Record) endedRecord() plog.LogRecord {
 	return r.Ended.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
 }
 
-// conflicts reports whether ended event ev differs from the first ended event:
-// a different timestamp, or a different value for a key both carry.
+// conflicts reports whether ended event ev differs from the stored ended
+// record (the first ended event, with the keys of later non-conflicting ones
+// added): a different timestamp, or a different value for a key both carry.
 func (r *Record) conflicts(ev lifecycle.Event) bool {
 	if ev.Timestamp != r.EndedTS {
 		return true
@@ -225,7 +224,6 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 
 	switch {
 	case firstEnded:
-		res.FirstEnded = true
 		sp.SetEndTimestamp(ev.Timestamp)
 		rl := r.Ended.ResourceLogs().AppendEmpty()
 		ev.Resource.CopyTo(rl.Resource())

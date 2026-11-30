@@ -67,6 +67,9 @@ type Store struct {
 // the in-memory index; the stored index is rewritten by the next Commit that
 // changes the key set. The undecodable keys are returned in skipped with
 // their decode errors. Only a failure to read storage returns an error.
+//
+// The stored index may therefore list keys that are missing in storage (see
+// Commit); Open tolerates them.
 func Open(ctx context.Context, c storage.Client) (s *Store, entries map[string]Entry, skipped map[string]error, err error) {
 	s = &Store{client: c, index: map[string]struct{}{}}
 	b, err := c.Get(ctx, indexKey)
@@ -104,6 +107,10 @@ func Open(ctx context.Context, c storage.Client) (s *Store, entries map[string]E
 // Commit writes puts and removes deletes in one Batch, together with the
 // index when the key set changes. The in-memory index changes only if the
 // Batch succeeds.
+//
+// Deleting a key that Open dropped from the in-memory index (a skipped or
+// missing key) doesn't change the key set, so the stored index keeps listing
+// it until the next Commit that does change the key set.
 func (s *Store) Commit(ctx context.Context, puts map[string]Entry, deletes []string) error {
 	index := maps.Clone(s.index)
 	ops := make([]*storage.Operation, 0, len(puts)+len(deletes)+1)
