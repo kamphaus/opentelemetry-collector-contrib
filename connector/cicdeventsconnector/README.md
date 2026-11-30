@@ -69,7 +69,11 @@ a second span.
 
 All timers use the collector's clock, not the event timestamps, because the
 producer's clock may be skewed and events may arrive late. The timers survive a
-restart: time while the collector is down counts toward them.
+restart: time while the collector is down counts toward them. After an outage
+longer than `abandoned_timeout`, every open span is emitted as abandoned on the
+first check after start, and its real events that arrive afterwards, `ended`
+included, are dropped as `late`. Set `abandoned_timeout` longer than the longest
+outage you expect.
 
 ## Configuration
 
@@ -165,6 +169,11 @@ from 1s to 1m. A span can therefore be emitted twice:
   them fails: the whole batch is retried, including the spans the other
   pipelines already accepted.
 
+Events that arrive for a span while it is being sent are merged into its stored
+state, but if the send succeeds the span is replaced by its tombstone and those
+events are lost. They aren't in the emitted span and aren't counted in any
+metric. This includes an `ended` event for a span being sent as abandoned.
+
 ## What a rebuilt span lacks
 
 No lifecycle event carries span events, links, or dropped attribute, event and
@@ -184,8 +193,10 @@ leaves these questions open. This connector answers them as follows.
   description `abandoned: no ended event within <abandoned_timeout>`, for example
   `abandoned: no ended event within 30m0s`. No attribute is added. Once declared
   abandoned, the span stays abandoned, even if more `started` or `progress`
-  events arrive, unless an `ended` event arrives before the span was emitted
-  successfully; it is then emitted as an ended span after the grace period.
+  events arrive, unless an `ended` event arrives before the connector starts
+  sending the abandoned span; it is then emitted as an ended span after the
+  grace period. An `ended` event that arrives while the abandoned span is being
+  sent is lost if that send succeeds (see [Delivery](#delivery)).
 - **Resource and instrumentation scope of a rebuilt span.** They come from the
   first `ended` event, as "`ended` is final" does for the span's other fields.
   Without an `ended` event, they come from the event with the latest timestamp.
