@@ -528,8 +528,9 @@ func TestConsumeLogsNotBlockedByEmit(t *testing.T) {
 	require.Eventually(t, func() bool { return c.sink.callCount() == 1 }, 10*time.Second, time.Millisecond)
 
 	consumed := make(chan error, 1)
+	ld := logsOf(t, progress(2), progress(1))
 	go func() {
-		consumed <- c.ConsumeLogs(t.Context(), logsOf(t, progress(2), progress(1)))
+		consumed <- c.ConsumeLogs(t.Context(), ld)
 	}()
 	select {
 	case err := <-consumed:

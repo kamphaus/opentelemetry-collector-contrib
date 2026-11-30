@@ -232,5 +232,12 @@ func TestStoredFormatNames(t *testing.T) {
 	b, err := json.Marshal(map[string]Stamp{"k": {TS: 5, FromEnded: true}})
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"k":{"ts":5,"from_ended":true}}`, string(b))
-	assert.Equal(t, lifecycle.Origin(3), lifecycle.OriginRemote)
+
+	r := NewRecord(restartSeq[0].event(t))
+	r.Origin = lifecycle.OriginRemote
+	b, err = EncodeRecord(r)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+	assert.Equal(t, float64(3), m["origin"])
 }
