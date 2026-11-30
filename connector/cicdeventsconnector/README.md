@@ -170,15 +170,14 @@ from 1s to 1m. A span can therefore be emitted twice:
 No lifecycle event carries span events, links, or dropped attribute, event and
 link counts, so the rebuilt span has none. It only has the attributes the
 producer put on the events: attributes that other code set on the span are
-missing. See
-[What a rebuilt span lacks](https://github.com/open-telemetry/semantic-conventions/pull/4382)
-in the semantic conventions.
+missing. See the "What a rebuilt span lacks" section of `docs/cicd/cicd-events.md`
+in [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382).
 
 ## Decisions on the semantic conventions' open questions
 
-The pull request leaves these questions open (see its
-[Open questions](https://github.com/open-telemetry/semantic-conventions/pull/4382)).
-This connector answers them as follows.
+The "Open questions" section of `docs/cicd/cicd-events.md` in
+[semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382)
+leaves these questions open. This connector answers them as follows.
 
 - **End time and status of an abandoned span.** The end time is the collector
   time at which the span was declared abandoned. The status is `Error` with the
@@ -233,6 +232,18 @@ This connector answers them as follows.
   check.
 
 The connector's own metrics are listed in [documentation.md](documentation.md).
+
+## Warnings
+
+### Statefulness
+
+The connector keeps the merged state of every open span, and a tombstone for
+every recently emitted span, in memory and in the configured storage extension,
+so open spans survive a restart. All lifecycle events of a span must be sent to
+the same collector instance; otherwise each instance rebuilds an incomplete span
+from the events it received. See
+[Several collector instances](#several-collector-instances) for routing. See also
+[Statefulness](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/standard-warnings.md#statefulness).
 
 ## Limitations
 
