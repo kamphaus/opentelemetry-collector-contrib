@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/lifecycle"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/plogtest"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/pdatatest/ptracetest"
 )
 
@@ -132,6 +133,12 @@ var (
 	inconsistencySeq = []in{
 		{name: lifecycle.EventTaskStarted, ts: 10, attrs: map[string]any{lifecycle.AttrSpanParentID: parentP1}},
 		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{lifecycle.AttrSpanParentID: parentP2}},
+	}
+	secondEndedSeq = []in{
+		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "a"}},
+		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
+			"k": "a", "x": "y", lifecycle.AttrStatusCode: "ERROR", lifecycle.AttrStatusDescription: "boom",
+		}},
 	}
 	resourceSeq = []in{
 		{name: lifecycle.EventTaskStarted, ts: 10, service: "A"},
@@ -313,12 +320,60 @@ func TestMergeIdempotent(t *testing.T) {
 		"nothing removed": nothingRemovedSeq,
 		"inconsistency":   inconsistencySeq,
 		"resource":        resourceSeq,
+		"second ended":    secondEndedSeq,
 	}
 	for name, seq := range seqs {
 		t.Run(name, func(t *testing.T) {
 			once, _ := merge(t, seq, 1)
 			twice, _ := merge(t, seq, 2)
 			require.NoError(t, ptracetest.CompareTraces(once.Draft, twice.Draft))
+			require.NoError(t, plogtest.CompareLogs(once.Ended, twice.Ended))
+		})
+	}
+}
+
+func TestMergeSecondEndedOrderIndependentStatus(t *testing.T) {
+	ended := func(attrs map[string]any) in {
+		return in{name: lifecycle.EventTaskEnded, ts: 20, attrs: attrs}
+	}
+	cases := map[string]struct {
+		e1, e2      in
+		code        ptrace.StatusCode
+		description string
+	}{
+		"description then error code": {
+			e1:   ended(map[string]any{lifecycle.AttrStatusDescription: "boom"}),
+			e2:   ended(map[string]any{lifecycle.AttrStatusCode: "ERROR"}),
+			code: ptrace.StatusCodeError, description: "boom",
+		},
+		"ok code then ok with description": {
+			e1:   ended(map[string]any{lifecycle.AttrStatusCode: "OK"}),
+			e2:   ended(map[string]any{lifecycle.AttrStatusCode: "OK", lifecycle.AttrStatusDescription: "x"}),
+			code: ptrace.StatusCodeOk,
+		},
+		"error code then description": {
+			e1:   ended(map[string]any{lifecycle.AttrStatusCode: "ERROR"}),
+			e2:   ended(map[string]any{lifecycle.AttrStatusCode: "ERROR", lifecycle.AttrStatusDescription: "boom"}),
+			code: ptrace.StatusCodeError, description: "boom",
+		},
+		"description only": {
+			e1: ended(map[string]any{lifecycle.AttrStatusDescription: "boom"}),
+			e2: ended(map[string]any{"k": "v"}),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ab, abRes := merge(t, []in{tc.e1, tc.e2}, 1)
+			ba, baRes := merge(t, []in{tc.e2, tc.e1}, 1)
+			assert.False(t, abRes[1].ConflictingEnded)
+			assert.False(t, baRes[1].ConflictingEnded)
+			for _, r := range []*Record{ab, ba} {
+				assert.Equal(t, tc.code, span(r).Status().Code())
+				assert.Equal(t, tc.description, span(r).Status().Message())
+			}
+			require.NoError(t, ptracetest.CompareTraces(ab.Draft, ba.Draft))
+			assert.Equal(t, ab.Ended.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().AsRaw(),
+				ba.Ended.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().AsRaw())
 		})
 	}
 }

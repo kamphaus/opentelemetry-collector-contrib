@@ -36,7 +36,8 @@ type Stamp struct {
 }
 
 // replaces reports whether a value stamped s replaces one stamped cur. ok is
-// false when no value is stored yet.
+// false when no value is stored yet. Equal stamps keep the stored value by
+// design, so that receiving an event again doesn't change the result.
 func (s Stamp) replaces(cur Stamp, ok bool) bool {
 	switch {
 	case !ok:
@@ -226,13 +227,6 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 	case firstEnded:
 		res.FirstEnded = true
 		sp.SetEndTimestamp(ev.Timestamp)
-		if ev.HasStatus {
-			sp.Status().SetCode(ev.StatusCode)
-			sp.Status().SetMessage(ev.StatusDescription)
-		} else {
-			sp.Status().SetCode(ptrace.StatusCodeUnset)
-			sp.Status().SetMessage("")
-		}
 		rl := r.Ended.ResourceLogs().AppendEmpty()
 		ev.Resource.CopyTo(rl.Resource())
 		rl.SetSchemaUrl(ev.ResourceSchemaURL)
@@ -245,17 +239,6 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 	case ended:
 		// A non-conflicting later ended event: only the keys the first lacked change.
 		stored := r.endedRecord().Attributes()
-		_, hadCode := stored.Get(lifecycle.AttrStatusCode)
-		takeCode := !hadCode && ev.HasStatus
-		if takeCode {
-			sp.Status().SetCode(ev.StatusCode)
-		}
-		// A description applies only to an Error status.
-		_, hadDesc := stored.Get(lifecycle.AttrStatusDescription)
-		_, hasDesc := ev.Raw.Attributes().Get(lifecycle.AttrStatusDescription)
-		if hasDesc && (takeCode || !hadDesc) && sp.Status().Code() == ptrace.StatusCodeError {
-			sp.Status().SetMessage(ev.StatusDescription)
-		}
 		ev.Raw.Attributes().Range(func(k string, v pcommon.Value) bool {
 			if _, ok := stored.Get(k); !ok {
 				v.CopyTo(stored.PutEmpty(k))
@@ -263,5 +246,28 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 			return true
 		})
 	}
+	if ended {
+		setStatus(sp.Status(), r.endedRecord().Attributes())
+	}
 	return res
+}
+
+// setStatus derives the span status from the merged ended record's
+// attributes, so it doesn't depend on the order ended events arrive in. A
+// description applies only to an Error status.
+func setStatus(status ptrace.Status, attrs pcommon.Map) {
+	code := ptrace.StatusCodeUnset
+	if v, ok := attrs.Get(lifecycle.AttrStatusCode); ok {
+		switch v.AsString() {
+		case "OK":
+			code = ptrace.StatusCodeOk
+		case "ERROR":
+			code = ptrace.StatusCodeError
+		}
+	}
+	status.SetCode(code)
+	status.SetMessage("")
+	if v, ok := attrs.Get(lifecycle.AttrStatusDescription); ok && code == ptrace.StatusCodeError {
+		status.SetMessage(v.AsString())
+	}
 }
