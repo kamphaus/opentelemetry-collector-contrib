@@ -1,0 +1,67 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package state // import "github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/state"
+
+import (
+	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/lifecycle"
+)
+
+// Span flag bits from the OTLP span flags: the low byte holds the W3C trace
+// flags.
+const (
+	spanFlagsTraceMask uint32 = 0xff
+	spanFlagsHasRemote uint32 = 0x100
+	spanFlagsIsRemote  uint32 = 0x200
+)
+
+// BuildSpan returns a new ResourceSpans holding the span r describes, without
+// modifying r. startFallback is true when no event gave the start time and
+// the earliest event timestamp was used instead. inconsistencies holds
+// "start_time" when the start is after the end; both values are kept.
+//
+// A record without an ended event is built as abandoned: the caller must have
+// set AbandonedAt. If it didn't, the span is still built, with end time 0.
+func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSpans, startFallback bool, inconsistencies []string) {
+	rs = ptrace.NewResourceSpans()
+	r.Draft.ResourceSpans().At(0).CopyTo(rs)
+	s := rs.ScopeSpans().At(0).Spans().At(0)
+
+	flags := s.Flags() & spanFlagsTraceMask
+	if r.Origin != lifecycle.OriginUnknown {
+		flags |= spanFlagsHasRemote
+	}
+	if r.Origin == lifecycle.OriginRemote {
+		flags |= spanFlagsIsRemote
+	}
+	s.SetFlags(flags)
+
+	if r.Origin == lifecycle.OriginNone {
+		s.SetParentSpanID(pcommon.NewSpanIDEmpty())
+	}
+
+	if !r.StartKnown {
+		s.SetStartTimestamp(r.EarliestTS)
+		startFallback = true
+	}
+
+	if !r.HasEnded() {
+		if r.AbandonedAt.IsZero() {
+			s.SetEndTimestamp(0)
+		} else {
+			s.SetEndTimestamp(pcommon.NewTimestampFromTime(r.AbandonedAt))
+		}
+		s.Status().SetCode(ptrace.StatusCodeError)
+		s.Status().SetMessage("abandoned: no ended event within " + abandonedTimeout.String())
+	}
+
+	if s.StartTimestamp() > s.EndTimestamp() {
+		inconsistencies = []string{FieldStartTime}
+	}
+	return rs, startFallback, inconsistencies
+}
