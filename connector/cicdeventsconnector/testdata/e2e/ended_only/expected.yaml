@@ -1,0 +1,36 @@
+# The same span as restart_example: ended carries everything the earlier
+# events said about the span.
+resourceSpans:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: cicd.pipeline.name
+          value:
+            stringValue: build
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "42"
+    scopeSpans:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        spans:
+          - traceId: 0af7651916cd43dd8448eb211c80319c
+            spanId: b7ad6b7169203331
+            parentSpanId: 00f067aa0ba902b7
+            flags: 1
+            name: RUN build
+            kind: 2
+            startTimeUnixNano: "1700000000000000000"
+            endTimeUnixNano: "1700003600000000000"
+            attributes:
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: timeout
+              - key: error.type
+                value:
+                  stringValue: timeout
+            status:
+              code: 2

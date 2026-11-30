@@ -1,0 +1,147 @@
+# A pipeline run with two task runs; the second task fails, and so does the run.
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: cicd.pipeline.name
+          value:
+            stringValue: ci
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "44"
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        logRecords:
+          - eventName: cicd.server.pipeline.run.started
+            timeUnixNano: "1700000000000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "1000000000000001"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN ci
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: none
+          - eventName: cicd.pipeline.task.started
+            timeUnixNano: "1700000001000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000001"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: build
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: "1000000000000001"
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: build
+          - eventName: cicd.pipeline.task.ended
+            timeUnixNano: "1700000060000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000001"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: build
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: "1000000000000001"
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000001000000000"
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: build
+              - key: cicd.pipeline.task.run.result
+                value:
+                  stringValue: success
+              - key: otel.status_code
+                value:
+                  stringValue: OK
+          - eventName: cicd.pipeline.task.started
+            timeUnixNano: "1700000061000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000002"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: test
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: "1000000000000001"
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: test
+          - eventName: cicd.pipeline.task.ended
+            timeUnixNano: "1700000120000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000002"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: test
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: "1000000000000001"
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000061000000000"
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: test
+              - key: cicd.pipeline.task.run.result
+                value:
+                  stringValue: failure
+              - key: otel.status_code
+                value:
+                  stringValue: ERROR
+              - key: otel.status_description
+                value:
+                  stringValue: exit code 1
+          - eventName: cicd.server.pipeline.run.ended
+            timeUnixNano: "1700000121000000000"
+            traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "1000000000000001"
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN ci
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: none
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000000000000000"
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: failure
+              - key: otel.status_code
+                value:
+                  stringValue: ERROR
+              - key: otel.status_description
+                value:
+                  stringValue: task test failed

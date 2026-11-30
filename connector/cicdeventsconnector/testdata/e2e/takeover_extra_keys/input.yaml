@@ -1,0 +1,128 @@
+# Controller A starts the pipeline run and restarts. Controller B takes over
+# and emits ended twice, because it can't tell whether it already did: the
+# second ended carries the same timestamp and values plus one extra key.
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: service.instance.id
+          value:
+            stringValue: controller-a
+        - key: cicd.pipeline.name
+          value:
+            stringValue: deploy
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "43"
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        logRecords:
+          - eventName: cicd.server.pipeline.run.started
+            timeUnixNano: "1700000000000000000"
+            traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+            spanId: 00f067aa0ba902b7
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN deploy
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: 53995c3f42cd8ad8
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: remote
+              - key: cicd.span.trace_state
+                value:
+                  stringValue: vendor=x
+              - key: vcs.ref.head.name
+                value:
+                  stringValue: main
+          - eventName: cicd.server.pipeline.run.progress
+            timeUnixNano: "1700000060000000000"
+            traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+            spanId: 00f067aa0ba902b7
+            flags: 1
+            attributes:
+              - key: cicd.pipeline.run.state
+                value:
+                  stringValue: executing
+              - key: cicd.pipeline.run.url.full
+                value:
+                  stringValue: https://ci.example.com/deploy/43
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: service.instance.id
+          value:
+            stringValue: controller-b
+        - key: cicd.pipeline.name
+          value:
+            stringValue: deploy
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "43"
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.1.0
+        logRecords:
+          # B didn't store the parent span ID, so it leaves out the parent
+          # and its origin.
+          - eventName: cicd.server.pipeline.run.ended
+            timeUnixNano: "1700000600000000000"
+            traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+            spanId: 00f067aa0ba902b7
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN deploy
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000000000000000"
+              - key: cicd.span.trace_state
+                value:
+                  stringValue: vendor=x
+              - key: cicd.pipeline.run.url.full
+                value:
+                  stringValue: https://ci.example.com/deploy/43
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: success
+              - key: otel.status_code
+                value:
+                  stringValue: OK
+          - eventName: cicd.server.pipeline.run.ended
+            timeUnixNano: "1700000600000000000"
+            traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+            spanId: 00f067aa0ba902b7
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN deploy
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000000000000000"
+              - key: cicd.span.trace_state
+                value:
+                  stringValue: vendor=x
+              - key: cicd.pipeline.run.url.full
+                value:
+                  stringValue: https://ci.example.com/deploy/43
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: success
+              - key: otel.status_code
+                value:
+                  stringValue: OK
+              - key: vcs.ref.head.revision
+                value:
+                  stringValue: 9a1f3c2

@@ -1,0 +1,59 @@
+# A task run that controller A starts and controller B reports progress for;
+# no ended event arrives.
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: service.instance.id
+          value:
+            stringValue: controller-a
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        logRecords:
+          - eventName: cicd.pipeline.task.started
+            timeUnixNano: "1700000000000000000"
+            traceId: 5b8efff798038103d269b633813fc60c
+            spanId: eee19b7ec3c1b174
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: test
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: eee19b7ec3c1b173
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: test
+              - key: cicd.pipeline.task.run.id
+                value:
+                  stringValue: "7"
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: service.instance.id
+          value:
+            stringValue: controller-b
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.1.0
+        logRecords:
+          - eventName: cicd.pipeline.task.progress
+            timeUnixNano: "1700000060000000000"
+            traceId: 5b8efff798038103d269b633813fc60c
+            spanId: eee19b7ec3c1b174
+            flags: 1
+            attributes:
+              - key: cicd.pipeline.task.run.url.full
+                value:
+                  stringValue: https://ci.example.com/runs/7

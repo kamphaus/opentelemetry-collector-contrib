@@ -1,0 +1,73 @@
+# The Overview example of cicd-events.md: the controller restarts while the
+# pipeline run is executing.
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: cicd.pipeline.name
+          value:
+            stringValue: build
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "42"
+    scopeLogs:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        logRecords:
+          # t0
+          - eventName: cicd.server.pipeline.run.started
+            timeUnixNano: "1700000000000000000"
+            traceId: 0af7651916cd43dd8448eb211c80319c
+            spanId: b7ad6b7169203331
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN build
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: 00f067aa0ba902b7
+          # t1: heartbeat
+          - eventName: cicd.server.pipeline.run.progress
+            timeUnixNano: "1700000060000000000"
+            traceId: 0af7651916cd43dd8448eb211c80319c
+            spanId: b7ad6b7169203331
+            flags: 1
+          # t2
+          - eventName: cicd.server.pipeline.run.progress
+            timeUnixNano: "1700000120000000000"
+            traceId: 0af7651916cd43dd8448eb211c80319c
+            spanId: b7ad6b7169203331
+            flags: 1
+            attributes:
+              - key: cicd.pipeline.run.state
+                value:
+                  stringValue: executing
+          # t9: after the restart
+          - eventName: cicd.server.pipeline.run.ended
+            timeUnixNano: "1700003600000000000"
+            traceId: 0af7651916cd43dd8448eb211c80319c
+            spanId: b7ad6b7169203331
+            flags: 1
+            attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: RUN build
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: 00f067aa0ba902b7
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1700000000000000000"
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: timeout
+              - key: otel.status_code
+                value:
+                  stringValue: ERROR
+              - key: error.type
+                value:
+                  stringValue: timeout

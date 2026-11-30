@@ -1,0 +1,69 @@
+# One pipeline run span (no parent) and its two task run spans. Flags:
+# sampled (0x1) and HAS_IS_REMOTE (0x100). The status description is kept
+# for the Error spans.
+resourceSpans:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: cicd.pipeline.name
+          value:
+            stringValue: ci
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "44"
+    scopeSpans:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.0.0
+        spans:
+          - traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "1000000000000001"
+            flags: 257
+            name: RUN ci
+            kind: 2
+            startTimeUnixNano: "1700000000000000000"
+            endTimeUnixNano: "1700000121000000000"
+            attributes:
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: failure
+            status:
+              code: 2
+              message: task test failed
+          - traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000001"
+            parentSpanId: "1000000000000001"
+            flags: 257
+            name: build
+            kind: 1
+            startTimeUnixNano: "1700000001000000000"
+            endTimeUnixNano: "1700000060000000000"
+            attributes:
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: build
+              - key: cicd.pipeline.task.run.result
+                value:
+                  stringValue: success
+            status:
+              code: 1
+          - traceId: 7d8e1f2a3b4c5d6e7f8091a2b3c4d5e6
+            spanId: "2000000000000002"
+            parentSpanId: "1000000000000001"
+            flags: 257
+            name: test
+            kind: 1
+            startTimeUnixNano: "1700000061000000000"
+            endTimeUnixNano: "1700000120000000000"
+            attributes:
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: test
+              - key: cicd.pipeline.task.run.result
+                value:
+                  stringValue: failure
+            status:
+              code: 2
+              message: exit code 1

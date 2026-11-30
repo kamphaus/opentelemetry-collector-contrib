@@ -1,0 +1,40 @@
+# Emitted as abandoned when abandoned_timeout (30m) has passed since the last
+# event, on the collector clock. The test feeds every event at collector time
+# 1700003700s, so the span ends at 1700003700s + 30m. Resource and scope come
+# from the event with the latest timestamp (controller B). Flags: sampled (0x1) and
+# HAS_IS_REMOTE (0x100), since the parent is local.
+resourceSpans:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: ci-controller
+        - key: service.instance.id
+          value:
+            stringValue: controller-b
+    scopeSpans:
+      - scope:
+          name: example.com/ci/controller
+          version: 1.1.0
+        spans:
+          - traceId: 5b8efff798038103d269b633813fc60c
+            spanId: eee19b7ec3c1b174
+            parentSpanId: eee19b7ec3c1b173
+            flags: 257
+            name: test
+            kind: 1
+            startTimeUnixNano: "1700000000000000000"
+            endTimeUnixNano: "1700005500000000000"
+            attributes:
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: test
+              - key: cicd.pipeline.task.run.id
+                value:
+                  stringValue: "7"
+              - key: cicd.pipeline.task.run.url.full
+                value:
+                  stringValue: https://ci.example.com/runs/7
+            status:
+              code: 2
+              message: "abandoned: no ended event within 30m0s"
