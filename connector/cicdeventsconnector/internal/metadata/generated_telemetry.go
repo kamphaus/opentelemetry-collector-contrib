@@ -73,7 +73,7 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsEventsDropped, err = builder.meter.Int64Counter(
 		"otelcol_connector_cicdevents_events_dropped",
-		metric.WithDescription("Number of lifecycle log events dropped [Development]"),
+		metric.WithDescription("Number of lifecycle log events dropped. Every log record that isn't a lifecycle event is counted with reason unknown_event. [Development]"),
 		metric.WithUnit("{event}"),
 	)
 	errs = errors.Join(errs, err)
@@ -97,7 +97,7 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsOpenSpans, err = builder.meter.Int64UpDownCounter(
 		"otelcol_connector_cicdevents_open_spans",
-		metric.WithDescription("Number of spans currently open and awaiting an ended event [Development]"),
+		metric.WithDescription("Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry [Development]"),
 		metric.WithUnit("{span}"),
 	)
 	errs = errors.Join(errs, err)

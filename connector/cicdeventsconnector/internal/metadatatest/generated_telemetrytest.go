@@ -40,7 +40,7 @@ func AssertEqualConnectorCicdeventsEmitRetries(t *testing.T, tt *componenttest.T
 func AssertEqualConnectorCicdeventsEventsDropped(t *testing.T, tt *componenttest.Telemetry, dps []metricdata.DataPoint[int64], opts ...metricdatatest.Option) {
 	want := metricdata.Metrics{
 		Name:        "otelcol_connector_cicdevents_events_dropped",
-		Description: "Number of lifecycle log events dropped [Development]",
+		Description: "Number of lifecycle log events dropped. Every log record that isn't a lifecycle event is counted with reason unknown_event. [Development]",
 		Unit:        "{event}",
 		Data: metricdata.Sum[int64]{
 			Temporality: metricdata.CumulativeTemporality,
@@ -104,7 +104,7 @@ func AssertEqualConnectorCicdeventsInvalidFields(t *testing.T, tt *componenttest
 func AssertEqualConnectorCicdeventsOpenSpans(t *testing.T, tt *componenttest.Telemetry, dps []metricdata.DataPoint[int64], opts ...metricdatatest.Option) {
 	want := metricdata.Metrics{
 		Name:        "otelcol_connector_cicdevents_open_spans",
-		Description: "Number of spans currently open and awaiting an ended event [Development]",
+		Description: "Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry [Development]",
 		Unit:        "{span}",
 		Data: metricdata.Sum[int64]{
 			Temporality: metricdata.CumulativeTemporality,

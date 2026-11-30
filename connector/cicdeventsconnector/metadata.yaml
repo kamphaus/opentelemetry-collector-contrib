@@ -24,7 +24,7 @@ telemetry:
         value_type: int
         monotonic: true
     connector_cicdevents_events_dropped:
-      description: Number of lifecycle log events dropped
+      description: Number of lifecycle log events dropped. Every log record that isn't a lifecycle event is counted with reason unknown_event.
       unit: "{event}"
       enabled: true
       stability: development
@@ -56,7 +56,7 @@ telemetry:
         value_type: int
         monotonic: true
     connector_cicdevents_open_spans:
-      description: Number of spans currently open and awaiting an ended event
+      description: Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry
       unit: "{span}"
       enabled: true
       stability: development

@@ -16,7 +16,7 @@ Number of retried span emissions
 
 ### otelcol_connector_cicdevents_events_dropped
 
-Number of lifecycle log events dropped
+Number of lifecycle log events dropped. Every log record that isn't a lifecycle event is counted with reason unknown_event.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
@@ -48,7 +48,7 @@ Number of event fields that were invalid
 
 ### otelcol_connector_cicdevents_open_spans
 
-Number of spans currently open and awaiting an ended event
+Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |

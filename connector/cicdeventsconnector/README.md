@@ -226,7 +226,11 @@ leaves these questions open. This connector answers them as follows.
 - If no event gave the start time, the earliest event timestamp is used and
   counted in `start_time_fallbacks`.
 - An event without a timestamp uses its observed timestamp, else the time it was
-  received.
+  received; in the last case, an event received again gets a new timestamp, so
+  receiving it again isn't idempotent.
+- Every log record that isn't a lifecycle event is counted in `events_dropped`
+  as `unknown_event`, so route only lifecycle events to the connector to keep
+  that count meaningful.
 - On start, a stored span state that can't be decoded is skipped with a warning,
   counted as a storage error, and deleted from storage by the next emission
   check.
