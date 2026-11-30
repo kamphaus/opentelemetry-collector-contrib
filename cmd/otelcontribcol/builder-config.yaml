@@ -267,6 +267,7 @@ receivers:
 
 connectors:
   - gomod: go.opentelemetry.io/collector/connector/forwardconnector v0.166.1-0.20261126161120-4c6c46bf6bc6
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector v0.166.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/connector/countconnector v0.166.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/connector/datadogconnector v0.166.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/connector/exceptionsconnector v0.166.0

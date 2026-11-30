@@ -1,0 +1,7 @@
+cicdevents:
+  storage: file_storage
+cicdevents/custom:
+  storage: file_storage
+  ended_grace_period: 1s
+  abandoned_timeout: 10m
+  emitted_retention: 2h

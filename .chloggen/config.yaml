@@ -16,6 +16,7 @@ components:
     - cmd/telemetrygen
     - config/configdbauth
     - config/xconfigunit
+    - connector/cicdevents
     - connector/count
     - connector/datadog
     - connector/exceptions

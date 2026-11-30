@@ -1,0 +1,89 @@
+type: cicdevents
+display_name: CI/CD Events Connector
+
+status:
+  class: connector
+  stability:
+    development: [logs_to_traces]
+  distributions: []
+  warnings: [Statefulness]
+  codeowners:
+    active: [kamphaus]
+
+tests:
+  skip_lifecycle: true
+
+telemetry:
+  metrics:
+    connector_cicdevents_emit_retries:
+      description: Number of retried span emissions
+      unit: "{retry}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_events_dropped:
+      description: Number of lifecycle log events dropped
+      unit: "{event}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_events_received:
+      description: Number of lifecycle log events received
+      unit: "{event}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_inconsistencies:
+      description: Number of inconsistencies detected between events of the same span
+      unit: "{inconsistency}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_invalid_fields:
+      description: Number of event fields that were invalid
+      unit: "{field}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_open_spans:
+      description: Number of spans currently open and awaiting an ended event
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: false
+    connector_cicdevents_spans_emitted:
+      description: Number of spans emitted
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_start_time_fallbacks:
+      description: Number of spans emitted using a fallback start time
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
+    connector_cicdevents_storage_errors:
+      description: Number of storage errors
+      unit: "{error}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
