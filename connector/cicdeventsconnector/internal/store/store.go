@@ -63,38 +63,42 @@ type Store struct {
 }
 
 // Open reads the index and every key it lists. Keys listed in the index but
-// missing in storage are dropped from the in-memory index; the stored index
-// is rewritten by the next Commit that changes the key set.
-func Open(ctx context.Context, c storage.Client) (*Store, map[string]Entry, error) {
-	s := &Store{client: c, index: map[string]struct{}{}}
+// missing in storage, and keys whose value can't be decoded, are dropped from
+// the in-memory index; the stored index is rewritten by the next Commit that
+// changes the key set. The undecodable keys are returned in skipped with
+// their decode errors. Only a failure to read storage returns an error.
+func Open(ctx context.Context, c storage.Client) (s *Store, entries map[string]Entry, skipped map[string]error, err error) {
+	s = &Store{client: c, index: map[string]struct{}{}}
 	b, err := c.Get(ctx, indexKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read index: %w", err)
+		return nil, nil, nil, fmt.Errorf("read index: %w", err)
 	}
-	entries := map[string]Entry{}
+	entries = map[string]Entry{}
+	skipped = map[string]error{}
 	if b == nil {
-		return s, entries, nil
+		return s, entries, skipped, nil
 	}
 	var keys []string
 	if err := json.Unmarshal(b, &keys); err != nil {
-		return nil, nil, fmt.Errorf("decode index: %w", err)
+		return nil, nil, nil, fmt.Errorf("decode index: %w", err)
 	}
 	for _, k := range keys {
 		v, err := c.Get(ctx, k)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read %q: %w", k, err)
+			return nil, nil, nil, fmt.Errorf("read %q: %w", k, err)
 		}
 		if v == nil {
 			continue
 		}
 		e, err := decodeEntry(v)
 		if err != nil {
-			return nil, nil, fmt.Errorf("decode %q: %w", k, err)
+			skipped[k] = err
+			continue
 		}
 		entries[k] = e
 		s.index[k] = struct{}{}
 	}
-	return s, entries, nil
+	return s, entries, skipped, nil
 }
 
 // Commit writes puts and removes deletes in one Batch, together with the

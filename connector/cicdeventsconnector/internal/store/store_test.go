@@ -64,7 +64,7 @@ func TestSpanKey(t *testing.T) {
 func TestCommitAndOpen(t *testing.T) {
 	ctx := t.Context()
 	client := newClient()
-	s, entries, err := Open(ctx, client)
+	s, entries, _, err := Open(ctx, client)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 
@@ -75,7 +75,7 @@ func TestCommitAndOpen(t *testing.T) {
 	puts := map[string]Entry{k1: {Record: r1}, k2: {Record: r2}, k3: {Tombstone: ts}}
 	require.NoError(t, s.Commit(ctx, puts, nil))
 
-	_, got, err := Open(ctx, client)
+	_, got, _, err := Open(ctx, client)
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	for k, want := range puts {
@@ -90,7 +90,7 @@ func TestCommitAndOpen(t *testing.T) {
 func TestCommitDelete(t *testing.T) {
 	ctx := t.Context()
 	client := newClient()
-	s, _, err := Open(ctx, client)
+	s, _, _, err := Open(ctx, client)
 	require.NoError(t, err)
 	k1, r1 := testRecord(t, 1, "a")
 	k2, r2 := testRecord(t, 2, "b")
@@ -107,7 +107,7 @@ func TestCommitDelete(t *testing.T) {
 	require.NoError(t, json.Unmarshal(b, &index))
 	assert.Equal(t, []string{k2}, index)
 
-	_, got, err := Open(ctx, client)
+	_, got, _, err := Open(ctx, client)
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 	assert.Contains(t, got, k2)
@@ -123,7 +123,7 @@ func TestOpenMissingKey(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, client.Set(ctx, indexKey, b))
 
-	s, got, err := Open(ctx, client)
+	s, got, _, err := Open(ctx, client)
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 	assert.Contains(t, got, k1)
@@ -133,20 +133,63 @@ func TestOpenMissingKey(t *testing.T) {
 func TestOpenUndecodableValue(t *testing.T) {
 	ctx := t.Context()
 	client := newClient()
-	k := SpanKey(pcommon.TraceID{1}, pcommon.SpanID{1})
-	require.NoError(t, client.Set(ctx, k, []byte("garbage")))
-	b, err := json.Marshal([]string{k})
+	k1, r1 := testRecord(t, 1, "a")
+	bad := SpanKey(pcommon.TraceID{1}, pcommon.SpanID{2})
+	require.NoError(t, client.Set(ctx, k1, encoded(t, Entry{Record: r1})))
+	require.NoError(t, client.Set(ctx, bad, []byte("garbage")))
+	b, err := json.Marshal([]string{k1, bad})
 	require.NoError(t, err)
 	require.NoError(t, client.Set(ctx, indexKey, b))
 
-	_, _, err = Open(ctx, client)
-	require.ErrorContains(t, err, k)
+	s, got, skipped, err := Open(ctx, client)
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
+	assert.Contains(t, got, k1)
+	require.Len(t, skipped, 1)
+	assert.Error(t, skipped[bad])
+	assert.Equal(t, map[string]struct{}{k1: {}}, s.index)
+
+	// The next commit that changes the key set drops the key from the stored index.
+	k3, r3 := testRecord(t, 3, "c")
+	require.NoError(t, s.Commit(ctx, map[string]Entry{k3: {Record: r3}}, nil))
+	b, err = client.Get(ctx, indexKey)
+	require.NoError(t, err)
+	var index []string
+	require.NoError(t, json.Unmarshal(b, &index))
+	assert.ElementsMatch(t, []string{k1, k3}, index)
+}
+
+func TestOpenGetError(t *testing.T) {
+	ctx := t.Context()
+	inner := newClient()
+	k1, r1 := testRecord(t, 1, "a")
+	s, _, _, err := Open(ctx, inner)
+	require.NoError(t, err)
+	require.NoError(t, s.Commit(ctx, map[string]Entry{k1: {Record: r1}}, nil))
+
+	_, _, _, err = Open(ctx, &getErrClient{Client: inner, key: indexKey})
+	require.ErrorContains(t, err, "boom")
+	_, _, _, err = Open(ctx, &getErrClient{Client: inner, key: k1})
+	require.ErrorContains(t, err, "boom")
+}
+
+// getErrClient fails Get for one key.
+type getErrClient struct {
+	storage.Client
+	key string
+}
+
+func (c *getErrClient) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == c.key {
+		return nil, errors.New("boom")
+	}
+	return c.Client.Get(ctx, key)
 }
 
 func TestCommitIndexOnlyWhenKeySetChanges(t *testing.T) {
 	ctx := t.Context()
 	rec := &recordingClient{Client: newClient()}
-	s, _, err := Open(ctx, rec)
+	s, _, _, err := Open(ctx, rec)
 	require.NoError(t, err)
 	k1, r1 := testRecord(t, 1, "a")
 	require.NoError(t, s.Commit(ctx, map[string]Entry{k1: {Record: r1}}, nil))
@@ -161,7 +204,7 @@ func TestCommitIndexOnlyWhenKeySetChanges(t *testing.T) {
 func TestCommitBatchError(t *testing.T) {
 	ctx := t.Context()
 	fc := &recordingClient{Client: newClient()}
-	s, _, err := Open(ctx, fc)
+	s, _, _, err := Open(ctx, fc)
 	require.NoError(t, err)
 	k1, r1 := testRecord(t, 1, "a")
 	require.NoError(t, s.Commit(ctx, map[string]Entry{k1: {Record: r1}}, nil))
@@ -179,7 +222,7 @@ func TestCommitBatchError(t *testing.T) {
 }
 
 func TestCommitRejectsInvalidEntry(t *testing.T) {
-	s, _, err := Open(t.Context(), newClient())
+	s, _, _, err := Open(t.Context(), newClient())
 	require.NoError(t, err)
 	k1, r1 := testRecord(t, 1, "a")
 	require.Error(t, s.Commit(t.Context(), map[string]Entry{k1: {}}, nil))

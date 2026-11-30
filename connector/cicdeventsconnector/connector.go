@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -81,9 +82,13 @@ func (c *cicdConnector) Start(ctx context.Context, host component.Host) error {
 	if err != nil {
 		return fmt.Errorf("get storage client: %w", err)
 	}
-	s, entries, err := store.Open(ctx, client)
+	s, entries, skipped, err := store.Open(ctx, client)
 	if err != nil {
 		return errors.Join(fmt.Errorf("load state: %w", err), client.Close(ctx))
+	}
+	for _, k := range slices.Sorted(maps.Keys(skipped)) {
+		c.logger.Warn("dropped undecodable span state from storage", zap.String("key", k), zap.Error(skipped[k]))
+		c.tb.ConnectorCicdeventsStorageErrors.Add(ctx, 1)
 	}
 
 	c.mu.Lock()
