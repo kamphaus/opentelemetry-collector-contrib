@@ -245,8 +245,15 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 	case ended:
 		// A non-conflicting later ended event: only the keys the first lacked change.
 		stored := r.endedRecord().Attributes()
-		if _, ok := stored.Get(lifecycle.AttrStatusCode); !ok && ev.HasStatus {
+		_, hadCode := stored.Get(lifecycle.AttrStatusCode)
+		takeCode := !hadCode && ev.HasStatus
+		if takeCode {
 			sp.Status().SetCode(ev.StatusCode)
+		}
+		// A description applies only to an Error status.
+		_, hadDesc := stored.Get(lifecycle.AttrStatusDescription)
+		_, hasDesc := ev.Raw.Attributes().Get(lifecycle.AttrStatusDescription)
+		if hasDesc && (takeCode || !hadDesc) && sp.Status().Code() == ptrace.StatusCodeError {
 			sp.Status().SetMessage(ev.StatusDescription)
 		}
 		ev.Raw.Attributes().Range(func(k string, v pcommon.Value) bool {

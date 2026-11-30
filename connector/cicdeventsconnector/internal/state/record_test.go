@@ -262,6 +262,27 @@ func TestMergeSecondEnded(t *testing.T) {
 		}, endedAttrs(r))
 	})
 
+	descriptionCases := map[string]struct {
+		code string
+		want string
+	}{
+		"error": {code: "ERROR", want: "boom"},
+		"ok":    {code: "OK", want: ""},
+	}
+	for name, tc := range descriptionCases {
+		t.Run("extra description "+name, func(t *testing.T) {
+			r, _ := merge(t, []in{{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
+				lifecycle.AttrStatusCode: tc.code,
+			}}}, 1)
+			res := r.Merge(in{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
+				lifecycle.AttrStatusCode: tc.code, lifecycle.AttrStatusDescription: "boom",
+			}}.event(t), testNow)
+			assert.Equal(t, MergeResult{}, res)
+			assert.Equal(t, tc.want, span(r).Status().Message())
+			assert.Equal(t, "boom", endedAttrs(r)[lifecycle.AttrStatusDescription])
+		})
+	}
+
 	conflicts := map[string]in{
 		"different timestamp": {name: lifecycle.EventTaskEnded, ts: 21, attrs: map[string]any{"k": "a", "y": "b"}},
 		"different value":     {name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "b", "y": "b"}},
