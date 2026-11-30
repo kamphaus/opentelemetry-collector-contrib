@@ -61,8 +61,8 @@ go.opentelemetry.io/collector/consumer/consumertest v0.166.1-0.20261126161120-4c
 go.opentelemetry.io/collector/consumer/consumertest v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:C8Ljt8ZYoQe5JIKpTKS8iOjKswTcHBWUjVlP0FFu62s=
 go.opentelemetry.io/collector/consumer/xconsumer v0.166.0 h1:0YPpL99WAp1vwkcSHF4VAlIEf0PZ0mmBNwQqsLxYuZo=
 go.opentelemetry.io/collector/consumer/xconsumer v0.166.0/go.mod h1:H1X5FmOXnIoB2pasUAOoKgjret0ZzdtO1qVWaZx2ld4=
-go.opentelemetry.io/collector/featuregate v1.72.0 h1:4DzXzx56ygZWwRsThlFFB7DaGoHBAWtPQE+4cHd/uLs=
-go.opentelemetry.io/collector/featuregate v1.72.0/go.mod h1:dRYifiJa2vQ6LWpPwHny4mL82mnGWsWEVeVWw+DhYJw=
+go.opentelemetry.io/collector/featuregate v1.72.1-0.20261126161120-4c6c46bf6bc6 h1:dNWHQvLKBxlOqNJ/tFbBtXMAnrBxEb1rDNW64IHIiio=
+go.opentelemetry.io/collector/featuregate v1.72.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:dRYifiJa2vQ6LWpPwHny4mL82mnGWsWEVeVWw+DhYJw=
 go.opentelemetry.io/collector/internal/componentalias v0.166.0 h1:9qkhb3JKhIXyIY3hgfO9RUbXcArdjJIUMoll+KTN5/k=
 go.opentelemetry.io/collector/internal/componentalias v0.166.0/go.mod h1:NQ5FeMP2T33VOWs9oGi+UnjUEqESGVP3mrLfniibRTc=
 go.opentelemetry.io/collector/internal/fanoutconsumer v0.166.0 h1:cQpsFFBH/yinS4BjrkFRJ/hYv7K6MJk+Ji4bQ5FqgrY=
@@ -71,10 +71,12 @@ go.opentelemetry.io/collector/internal/testutil v0.166.0 h1:mLGz8ZitS2fx52+Sk60+
 go.opentelemetry.io/collector/internal/testutil v0.166.0/go.mod h1:VkCqiUejvrsdqGEOGJkVPnjde+R8se+aVXcbR6teGWM=
 go.opentelemetry.io/collector/pdata v1.72.1-0.20261126161120-4c6c46bf6bc6 h1:b2+bk6Je2yRHPNdLzf8WMO0fHNIqPRBgi2PpttJdg70=
 go.opentelemetry.io/collector/pdata v1.72.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:c2hWgmQKKz8h5yIeK1sMIKvqsqQ5BmAeFTpjIS64Qa4=
-go.opentelemetry.io/collector/pdata/pprofile v0.166.0 h1:JA84IpKrQQmlFOFtili6vVKJVIF3AFIUzm+0IKgScIQ=
-go.opentelemetry.io/collector/pdata/pprofile v0.166.0/go.mod h1:/82x/sE1T+vm123qdkc3oEBmNS+SquEgrkBR9a9FsBM=
-go.opentelemetry.io/collector/pdata/testdata v0.166.0 h1:8SEMZEjG8FWVM/jbIXA2G0A8zAfafj/gisVEYL8SWMw=
-go.opentelemetry.io/collector/pdata/testdata v0.166.0/go.mod h1:8cdimfSFY94XAy82I+ymoNQq4v6l0GtJj31TSMMQSvg=
+go.opentelemetry.io/collector/pdata/pprofile v0.166.1-0.20261126161120-4c6c46bf6bc6 h1:O3w3NmeJaKZRFU6lGvmberhjitT5cSTFsBSD6+XDpMM=
+go.opentelemetry.io/collector/pdata/pprofile v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:/82x/sE1T+vm123qdkc3oEBmNS+SquEgrkBR9a9FsBM=
+go.opentelemetry.io/collector/pdata/testdata v0.166.1-0.20261126161120-4c6c46bf6bc6 h1:BDVIwo0nqWZhKVicfrV4ZEsudtPgdj+Kh7mTwfXDa5I=
+go.opentelemetry.io/collector/pdata/testdata v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:8cdimfSFY94XAy82I+ymoNQq4v6l0GtJj31TSMMQSvg=
+go.opentelemetry.io/collector/pdata/xpdata v0.166.1-0.20261126161120-4c6c46bf6bc6 h1:7Qcb4M+zXez6OuGxFj2xZmZDtW4YnuCSVJmIZJnHWvA=
+go.opentelemetry.io/collector/pdata/xpdata v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:1IW9wsdUG0HwVlNijyBTC9rikMKnYK3bow5oNe2gSiM=
 go.opentelemetry.io/collector/pipeline v1.72.0 h1:YysqcYXLeSa6MlFWjWDNK2TqJcs4BGpQwGVgOi7LQJY=
 go.opentelemetry.io/collector/pipeline v1.72.0/go.mod h1:4S7iD/7hGDNXg4yPi+5es5WTvwo/Uie2OoHio79xokI=
 go.opentelemetry.io/collector/pipeline/xpipeline v0.166.0 h1:ibY5REAR7DkhlzIRkK/xL0NXfvzsjqTlnP/4urkM4/w=
