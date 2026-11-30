@@ -51,17 +51,19 @@ func backoff(attempts int) time.Duration {
 	return d
 }
 
-// run calls tick every interval until stop is closed.
-func (c *cicdConnector) run(stop <-chan struct{}, done chan<- struct{}) {
+// run calls tick every interval until ctx is canceled. Canceling ctx also
+// cancels a running tick's ConsumeTraces, which is then retried like any
+// non-permanent failure.
+func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
 	t := time.NewTicker(c.interval)
 	defer t.Stop()
 	for {
 		select {
-		case <-stop:
+		case <-ctx.Done():
 			return
 		case <-t.C:
-			c.tick(context.Background())
+			c.tick(ctx)
 		}
 	}
 }
@@ -71,8 +73,12 @@ func (c *cicdConnector) run(stop <-chan struct{}, done chan<- struct{}) {
 // expired tombstones and undecodable keys in one storage commit.
 //
 // If the commit fails, the records and tombstones are left as before it, so
-// spans accepted downstream may be emitted again (at-least-once). The retry
-// backoff of a failed emission still applies.
+// spans accepted downstream may be emitted again (at-least-once), and every
+// emitted key gets a retry backoff so that a storage outage doesn't resend
+// them on every tick. The backoff is not persisted: a restart emits them
+// again. If both the emission and the commit fail, the new AbandonedAt
+// isn't kept either, so the abandoned end time of that span may move to a
+// later tick.
 func (c *cicdConnector) tick(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -82,7 +88,13 @@ func (c *cicdConnector) tick(ctx context.Context) {
 
 	now := c.now()
 	puts := map[string]store.Entry{}
-	deletes := slices.Clone(c.skipped)
+	var deletes []string
+	for _, k := range c.skipped {
+		// A key that ConsumeLogs rewrote holds a live entry: never delete it.
+		if _, live := c.entries[k]; !live {
+			deletes = append(deletes, k)
+		}
+	}
 	var due []string
 	for k, e := range c.entries {
 		switch {
@@ -113,6 +125,12 @@ func (c *cicdConnector) tick(ctx context.Context) {
 		if err := c.store.Commit(ctx, puts, deletes); err != nil {
 			c.tb.ConnectorCicdeventsStorageErrors.Add(ctx, 1)
 			c.logger.Error("failed to persist emitted span state", zap.Error(err))
+			if retries == nil {
+				// The spans were accepted or permanently rejected downstream.
+				for _, k := range due {
+					c.retries[k] = c.nextRetry(k, now)
+				}
+			}
 			maps.Copy(c.retries, retries)
 			return
 		}
@@ -172,8 +190,7 @@ func (c *cicdConnector) emit(ctx context.Context, now time.Time, due []string, p
 	default:
 		retries := make(map[string]retryState, len(due))
 		for _, k := range due {
-			r := c.retries[k]
-			retries[k] = retryState{attempts: r.attempts + 1, next: now.Add(backoff(r.attempts))}
+			retries[k] = c.nextRetry(k, now)
 		}
 		c.tb.ConnectorCicdeventsEmitRetries.Add(ctx, int64(len(due)))
 		c.logger.Warn("failed to emit spans, will retry", zap.Int("spans", len(due)), zap.Error(err))
@@ -183,6 +200,12 @@ func (c *cicdConnector) emit(ctx context.Context, now time.Time, due []string, p
 		puts[k] = store.Entry{Tombstone: &state.Tombstone{EmittedAt: now, Deadline: now.Add(c.cfg.EmittedRetention)}}
 	}
 	return nil
+}
+
+// nextRetry returns the retry state of key after one more failed attempt at now.
+func (c *cicdConnector) nextRetry(key string, now time.Time) retryState {
+	r := c.retries[key]
+	return retryState{attempts: r.attempts + 1, next: now.Add(backoff(r.attempts))}
 }
 
 // dueRecord reports whether rec is due at now. A record that is due as

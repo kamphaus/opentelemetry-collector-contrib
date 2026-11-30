@@ -126,11 +126,18 @@ type testSink struct {
 	mu    sync.Mutex
 	errs  []error
 	calls int
+	// block makes every call wait until its context is done.
+	block bool
 }
 
 func (s *testSink) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 	s.mu.Lock()
 	s.calls++
+	if s.block {
+		s.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	var err error
 	if len(s.errs) > 0 {
 		err, s.errs = s.errs[0], s.errs[1:]
@@ -146,6 +153,12 @@ func (s *testSink) failNext(errs ...error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.errs = append(s.errs, errs...)
+}
+
+func (s *testSink) setBlock(b bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.block = b
 }
 
 func (s *testSink) callCount() int {

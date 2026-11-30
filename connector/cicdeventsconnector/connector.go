@@ -46,8 +46,10 @@ type cicdConnector struct {
 	now    func() time.Time
 	// interval is the tick period of the emitter goroutine.
 	interval time.Duration
-	// stop and done control the emitter goroutine; nil while it isn't running.
-	stop, done chan struct{}
+	// cancel stops the emitter goroutine, which closes done on exit; both
+	// are nil while it isn't running.
+	cancel context.CancelFunc
+	done   chan struct{}
 
 	mu      sync.Mutex
 	client  storage.Client
@@ -56,7 +58,7 @@ type cicdConnector struct {
 	// retries holds the backoff state of records whose emission failed.
 	retries map[string]retryState
 	// skipped holds the undecodable keys found by Start, deleted by the next
-	// successful tick commit.
+	// successful tick commit unless ConsumeLogs rewrote them first.
 	skipped []string
 }
 
@@ -108,18 +110,20 @@ func (c *cicdConnector) Start(ctx context.Context, host component.Host) error {
 	c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, countRecords(entries))
 	c.mu.Unlock()
 
-	c.stop, c.done = make(chan struct{}), make(chan struct{})
-	go c.run(c.stop, c.done)
+	runCtx, cancel := context.WithCancel(context.Background())
+	c.cancel, c.done = cancel, make(chan struct{})
+	go c.run(runCtx, c.done)
 	return nil
 }
 
-// Shutdown stops the emitter goroutine, waiting for a running tick to
-// finish, then closes the storage client. Open spans stay in storage.
+// Shutdown stops the emitter goroutine, canceling a running tick's
+// ConsumeTraces and waiting for the tick to finish, then closes the storage
+// client. Open spans stay in storage.
 func (c *cicdConnector) Shutdown(ctx context.Context) error {
-	if c.stop != nil {
-		close(c.stop)
+	if c.cancel != nil {
+		c.cancel()
 		<-c.done
-		c.stop, c.done = nil, nil
+		c.cancel, c.done = nil, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -185,6 +189,10 @@ func (c *cicdConnector) ConsumeLogs(ctx context.Context, ld plog.Logs) error {
 		}
 	}
 	maps.Copy(c.entries, puts)
+	c.skipped = slices.DeleteFunc(c.skipped, func(k string) bool {
+		_, written := puts[k]
+		return written
+	})
 	if opened > 0 {
 		c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, opened)
 	}

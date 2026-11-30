@@ -313,6 +313,9 @@ func TestCrashBeforeTombstoneReemits(t *testing.T) {
 	require.NotNil(t, c1.entries[spanKey(1)].Record, "in-memory state is kept as before the commit")
 	metadatatest.AssertEqualConnectorCicdeventsStorageErrors(t, c1.tt, []metricdata.DataPoint[int64]{dp(1)}, metricdatatest.IgnoreTimestamp())
 	metadatatest.AssertEqualConnectorCicdeventsOpenSpans(t, c1.tt, []metricdata.DataPoint[int64]{dp(1)}, metricdatatest.IgnoreTimestamp())
+
+	c1.at(t, t0, 5*time.Second+999*time.Millisecond)
+	assert.Equal(t, 1, c1.sink.callCount(), "a failed commit backs off like a failed emission")
 	require.NoError(t, c1.Shutdown(t.Context()))
 
 	st.client.setBatchErr(nil)
@@ -439,4 +442,73 @@ func TestTickerEmits(t *testing.T) {
 	c.consume(t, started(1), ended(1))
 	require.Eventually(t, func() bool { return c.sink.SpanCount() == 1 }, 10*time.Second, time.Millisecond)
 	require.NoError(t, c.Shutdown(t.Context()))
+}
+
+func TestCommitFailureAfterEmitRetriesAfterBackoff(t *testing.T) {
+	st := newTestStorage()
+	c := newTestConnector(t, testConfig(), st)
+	t0 := c.clock.Now()
+	c.consume(t, started(1), ended(1))
+
+	st.client.setBatchErr(errBatch)
+	c.at(t, t0, 5*time.Second)
+	st.client.setBatchErr(nil)
+	c.at(t, t0, 5*time.Second+999*time.Millisecond)
+	assert.Equal(t, 1, c.sink.callCount())
+
+	c.at(t, t0, 6*time.Second)
+	assert.Equal(t, 2, c.sink.SpanCount(), "emitted again after the backoff")
+	require.NotNil(t, c.entries[spanKey(1)].Tombstone)
+	assert.Empty(t, c.retries)
+	assertNoMetric(t, c, "emit_retries")
+}
+
+func TestSkippedKeyRewrittenByConsumeLogs(t *testing.T) {
+	st := newTestStorage()
+	seed := newTestConnector(t, testConfig(), st)
+	seed.consume(t, started(1))
+	require.NoError(t, seed.Shutdown(t.Context()))
+	require.NoError(t, st.client.Set(t.Context(), spanKey(1), []byte("garbage")))
+
+	c := newTestConnector(t, testConfig(), st)
+	require.Equal(t, []string{spanKey(1)}, c.skipped)
+	t0 := c.clock.Now()
+	c.consume(t, started(1), ended(1))
+	assert.Empty(t, c.skipped)
+
+	c.at(t, t0, 5*time.Second)
+	assert.Equal(t, 1, c.sink.SpanCount())
+	require.NotNil(t, c.entries[spanKey(1)].Tombstone)
+	metadatatest.AssertEqualConnectorCicdeventsOpenSpans(t, c.tt, []metricdata.DataPoint[int64]{dp(0)}, metricdatatest.IgnoreTimestamp())
+}
+
+func TestTickNeverDeletesLiveSkippedKey(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, started(1), ended(1))
+	c.skipped = []string{spanKey(1)}
+
+	c.at(t, t0, 5*time.Second)
+	assert.Equal(t, 1, c.sink.SpanCount())
+	require.NotNil(t, c.entries[spanKey(1)].Tombstone)
+	assert.Empty(t, c.skipped)
+}
+
+func TestShutdownCancelsBlockedEmit(t *testing.T) {
+	cfg := testConfig()
+	cfg.EndedGracePeriod = 0
+	c := startTestConnector(t, cfg, newTestStorage(), time.Millisecond)
+	c.sink.setBlock(true)
+	c.consume(t, started(1), ended(1))
+	require.Eventually(t, func() bool { return c.sink.callCount() > 0 }, 10*time.Second, time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { done <- c.Shutdown(t.Context()) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Shutdown blocked on the downstream")
+	}
+	require.NotNil(t, c.entries[spanKey(1)].Record, "a canceled emission is retried later")
 }
