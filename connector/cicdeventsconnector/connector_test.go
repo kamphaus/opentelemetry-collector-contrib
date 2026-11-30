@@ -6,6 +6,7 @@ package cicdeventsconnector
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
@@ -117,9 +119,44 @@ func (s *testStorage) GetClient(context.Context, component.Kind, component.ID, s
 	return s.client, nil
 }
 
+// testSink is a traces sink that returns the queued errors, one per call,
+// before accepting data.
+type testSink struct {
+	consumertest.TracesSink
+	mu    sync.Mutex
+	errs  []error
+	calls int
+}
+
+func (s *testSink) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
+	s.mu.Lock()
+	s.calls++
+	var err error
+	if len(s.errs) > 0 {
+		err, s.errs = s.errs[0], s.errs[1:]
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.TracesSink.ConsumeTraces(ctx, td)
+}
+
+func (s *testSink) failNext(errs ...error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errs = append(s.errs, errs...)
+}
+
+func (s *testSink) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
 type testConn struct {
 	*cicdConnector
-	sink  *consumertest.TracesSink
+	sink  *testSink
 	clock *clock
 	tt    *componenttest.Telemetry
 	logs  *observer.ObservedLogs
@@ -131,17 +168,25 @@ func testConfig() *Config {
 	return cfg
 }
 
-// newTestConnector starts a connector on st with a manual clock set to a fixed time.
+// newTestConnector starts a connector on st with a manual clock set to a
+// fixed time. Its ticker never fires, so tests call tick directly.
 func newTestConnector(t *testing.T, cfg *Config, st *testStorage) *testConn {
+	t.Helper()
+	return startTestConnector(t, cfg, st, time.Duration(math.MaxInt64))
+}
+
+// startTestConnector is newTestConnector with the given tick interval.
+func startTestConnector(t *testing.T, cfg *Config, st *testStorage, interval time.Duration) *testConn {
 	t.Helper()
 	tt := componenttest.NewTelemetry()
 	t.Cleanup(func() { require.NoError(t, tt.Shutdown(context.WithoutCancel(t.Context()))) })
 	set := metadatatest.NewSettings(tt)
 	core, logs := observer.New(zapcore.DebugLevel)
 	set.Logger = zap.New(core)
-	sink := new(consumertest.TracesSink)
+	sink := new(testSink)
 	c, err := newConnector(set, cfg, sink)
 	require.NoError(t, err)
+	c.interval = interval
 	clk := &clock{t: time.Unix(1_000_000, 0).UTC()}
 	c.now = clk.Now
 	host := storagetest.NewStorageHost().WithExtension(cfg.Storage, st)

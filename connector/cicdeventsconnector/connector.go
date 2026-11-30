@@ -44,11 +44,20 @@ type cicdConnector struct {
 	tb     *metadata.TelemetryBuilder
 	id     component.ID
 	now    func() time.Time
+	// interval is the tick period of the emitter goroutine.
+	interval time.Duration
+	// stop and done control the emitter goroutine; nil while it isn't running.
+	stop, done chan struct{}
 
 	mu      sync.Mutex
 	client  storage.Client
 	store   *store.Store
 	entries map[string]store.Entry
+	// retries holds the backoff state of records whose emission failed.
+	retries map[string]retryState
+	// skipped holds the undecodable keys found by Start, deleted by the next
+	// successful tick commit.
+	skipped []string
 }
 
 var _ connector.Logs = (*cicdConnector)(nil)
@@ -59,13 +68,15 @@ func newConnector(set connector.Settings, cfg *Config, next consumer.Traces) (*c
 		return nil, err
 	}
 	return &cicdConnector{
-		cfg:     cfg,
-		next:    next,
-		logger:  set.Logger,
-		tb:      tb,
-		id:      set.ID,
-		now:     time.Now,
-		entries: map[string]store.Entry{},
+		cfg:      cfg,
+		next:     next,
+		logger:   set.Logger,
+		tb:       tb,
+		id:       set.ID,
+		now:      time.Now,
+		interval: tickInterval,
+		entries:  map[string]store.Entry{},
+		retries:  map[string]retryState{},
 	}, nil
 }
 
@@ -86,19 +97,30 @@ func (c *cicdConnector) Start(ctx context.Context, host component.Host) error {
 	if err != nil {
 		return errors.Join(fmt.Errorf("load state: %w", err), client.Close(ctx))
 	}
-	for _, k := range slices.Sorted(maps.Keys(skipped)) {
+	skippedKeys := slices.Sorted(maps.Keys(skipped))
+	for _, k := range skippedKeys {
 		c.logger.Warn("dropped undecodable span state from storage", zap.String("key", k), zap.Error(skipped[k]))
 		c.tb.ConnectorCicdeventsStorageErrors.Add(ctx, 1)
 	}
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.client, c.store, c.entries = client, s, entries
+	c.client, c.store, c.entries, c.skipped = client, s, entries, skippedKeys
 	c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, countRecords(entries))
+	c.mu.Unlock()
+
+	c.stop, c.done = make(chan struct{}), make(chan struct{})
+	go c.run(c.stop, c.done)
 	return nil
 }
 
+// Shutdown stops the emitter goroutine, waiting for a running tick to
+// finish, then closes the storage client. Open spans stay in storage.
 func (c *cicdConnector) Shutdown(ctx context.Context) error {
+	if c.stop != nil {
+		close(c.stop)
+		<-c.done
+		c.stop, c.done = nil, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.client == nil {
@@ -249,9 +271,9 @@ func eventName(ev lifecycle.Event) string {
 	}
 }
 
-// effects buffers the telemetry of one ConsumeLogs call, so that it is
-// recorded only once the call's commit succeeds and a replayed batch isn't
-// counted twice.
+// effects buffers telemetry until the outcome it depends on is known: the
+// commit of a ConsumeLogs call, so that a replayed batch isn't counted twice,
+// or the downstream acceptance of the spans of a tick.
 type effects struct {
 	counts []countEffect
 	logs   []logEffect
@@ -259,7 +281,7 @@ type effects struct {
 
 type countEffect struct {
 	counter metric.Int64Counter
-	attr    attribute.KeyValue
+	attrs   []attribute.KeyValue
 }
 
 type logEffect struct {
@@ -268,8 +290,8 @@ type logEffect struct {
 	fields []zap.Field
 }
 
-func (fx *effects) count(counter metric.Int64Counter, attr attribute.KeyValue) {
-	fx.counts = append(fx.counts, countEffect{counter: counter, attr: attr})
+func (fx *effects) count(counter metric.Int64Counter, attrs ...attribute.KeyValue) {
+	fx.counts = append(fx.counts, countEffect{counter: counter, attrs: attrs})
 }
 
 func (fx *effects) log(level zapcore.Level, msg string, fields ...zap.Field) {
@@ -278,7 +300,7 @@ func (fx *effects) log(level zapcore.Level, msg string, fields ...zap.Field) {
 
 func (fx *effects) apply(ctx context.Context, logger *zap.Logger) {
 	for _, e := range fx.counts {
-		e.counter.Add(ctx, 1, metric.WithAttributes(e.attr))
+		e.counter.Add(ctx, 1, metric.WithAttributes(e.attrs...))
 	}
 	for _, e := range fx.logs {
 		logger.Log(e.level, e.msg, e.fields...)

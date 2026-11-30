@@ -1,0 +1,263 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package cicdeventsconnector // import "github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector"
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"time"
+
+	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pdata/xpdata/xhash"
+	"go.opentelemetry.io/otel/attribute"
+	"go.uber.org/zap"
+
+	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/state"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/store"
+)
+
+// tickInterval is the period at which due spans are emitted.
+const tickInterval = time.Second
+
+// Bounds of the exponential backoff between emission retries.
+const (
+	minRetryBackoff = time.Second
+	maxRetryBackoff = time.Minute
+)
+
+// Values of the outcome attribute of the spans_emitted metric.
+const (
+	outcomeEnded     = "ended"
+	outcomeAbandoned = "abandoned"
+)
+
+// retryState is the backoff state of a record whose emission failed.
+type retryState struct {
+	attempts int
+	next     time.Time
+}
+
+func backoff(attempts int) time.Duration {
+	d := minRetryBackoff
+	for range attempts {
+		d *= 2
+		if d >= maxRetryBackoff {
+			return maxRetryBackoff
+		}
+	}
+	return d
+}
+
+// run calls tick every interval until stop is closed.
+func (c *cicdConnector) run(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	t := time.NewTicker(c.interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			c.tick(context.Background())
+		}
+	}
+}
+
+// tick emits the due spans in one ConsumeTraces call, then writes their
+// tombstones, the abandon times of newly abandoned records, and the removal of
+// expired tombstones and undecodable keys in one storage commit.
+//
+// If the commit fails, the records and tombstones are left as before it, so
+// spans accepted downstream may be emitted again (at-least-once). The retry
+// backoff of a failed emission still applies.
+func (c *cicdConnector) tick(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.store == nil {
+		return
+	}
+
+	now := c.now()
+	puts := map[string]store.Entry{}
+	deletes := slices.Clone(c.skipped)
+	var due []string
+	for k, e := range c.entries {
+		switch {
+		case e.Tombstone != nil:
+			if !now.Before(e.Tombstone.Deadline) {
+				deletes = append(deletes, k)
+			}
+		case e.Record != nil:
+			if r, ok := c.retries[k]; ok && now.Before(r.next) {
+				continue
+			}
+			rec, ok := c.dueRecord(e.Record, now)
+			if !ok {
+				continue
+			}
+			if rec != e.Record {
+				puts[k] = store.Entry{Record: rec}
+			}
+			due = append(due, k)
+		}
+	}
+	slices.Sort(due)
+	slices.Sort(deletes)
+
+	retries := c.emit(ctx, now, due, puts)
+
+	if len(puts) > 0 || len(deletes) > 0 {
+		if err := c.store.Commit(ctx, puts, deletes); err != nil {
+			c.tb.ConnectorCicdeventsStorageErrors.Add(ctx, 1)
+			c.logger.Error("failed to persist emitted span state", zap.Error(err))
+			maps.Copy(c.retries, retries)
+			return
+		}
+	}
+
+	var closed int64
+	for k, e := range puts {
+		if e.Tombstone != nil {
+			closed++
+			delete(c.retries, k)
+		}
+	}
+	maps.Copy(c.entries, puts)
+	for _, k := range deletes {
+		delete(c.entries, k)
+	}
+	maps.Copy(c.retries, retries)
+	c.skipped = nil
+	if closed > 0 {
+		c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, -closed)
+	}
+}
+
+// emit sends the spans of the due keys in one ConsumeTraces call. On success
+// or a permanent error, it puts their tombstones into puts. On another error,
+// it returns their new retry state.
+func (c *cicdConnector) emit(ctx context.Context, now time.Time, due []string, puts map[string]store.Entry) map[string]retryState {
+	if len(due) == 0 {
+		return nil
+	}
+	var fx effects
+	td := ptrace.NewTraces()
+	g := grouper{td: td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
+	for _, k := range due {
+		rec := c.record(puts, k)
+		rs, fallback, inconsistencies := rec.BuildSpan(c.cfg.AbandonedTimeout)
+		g.add(rs)
+		outcome := outcomeAbandoned
+		if rec.HasEnded() {
+			outcome = outcomeEnded
+		}
+		fx.count(c.tb.ConnectorCicdeventsSpansEmitted, attribute.String("outcome", outcome))
+		if fallback {
+			fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
+		}
+		for _, f := range inconsistencies {
+			fx.count(c.tb.ConnectorCicdeventsInconsistencies, attribute.String("field", f))
+		}
+	}
+
+	err := c.next.ConsumeTraces(ctx, td)
+	switch {
+	case err == nil:
+		fx.apply(ctx, c.logger)
+	case consumererror.IsPermanent(err):
+		c.logger.Error("dropped spans rejected by the next consumer", zap.Int("spans", len(due)), zap.Error(err))
+	default:
+		retries := make(map[string]retryState, len(due))
+		for _, k := range due {
+			r := c.retries[k]
+			retries[k] = retryState{attempts: r.attempts + 1, next: now.Add(backoff(r.attempts))}
+		}
+		c.tb.ConnectorCicdeventsEmitRetries.Add(ctx, int64(len(due)))
+		c.logger.Warn("failed to emit spans, will retry", zap.Int("spans", len(due)), zap.Error(err))
+		return retries
+	}
+	for _, k := range due {
+		puts[k] = store.Entry{Tombstone: &state.Tombstone{EmittedAt: now, Deadline: now.Add(c.cfg.EmittedRetention)}}
+	}
+	return nil
+}
+
+// dueRecord reports whether rec is due at now. A record that is due as
+// abandoned for the first time is returned as a clone with AbandonedAt set,
+// leaving rec unchanged until the commit succeeds. Once AbandonedAt is set,
+// the record stays due as abandoned until it is emitted or an ended event
+// makes it an ended span.
+func (c *cicdConnector) dueRecord(rec *state.Record, now time.Time) (*state.Record, bool) {
+	if rec.HasEnded() {
+		return rec, !now.Before(rec.EndedAt.Add(c.cfg.EndedGracePeriod))
+	}
+	if !rec.AbandonedAt.IsZero() {
+		return rec, true
+	}
+	if now.Before(rec.LastSeen.Add(c.cfg.AbandonedTimeout)) {
+		return nil, false
+	}
+	rec = rec.Clone()
+	rec.AbandonedAt = now
+	return rec, true
+}
+
+// record returns the working record of key: from puts if tick changed it,
+// else the committed one.
+func (c *cicdConnector) record(puts map[string]store.Entry, key string) *state.Record {
+	if e, ok := puts[key]; ok {
+		return e.Record
+	}
+	return c.entries[key].Record
+}
+
+type resourceKey struct {
+	schemaURL string
+	attrs     [16]byte
+}
+
+type scopeKey struct {
+	resource  resourceKey
+	schemaURL string
+	name      string
+	version   string
+	attrs     [16]byte
+}
+
+// grouper merges single-span ResourceSpans into td, one ResourceSpans per
+// distinct resource and one ScopeSpans per distinct scope within it.
+type grouper struct {
+	td        ptrace.Traces
+	resources map[resourceKey]ptrace.ResourceSpans
+	scopes    map[scopeKey]ptrace.ScopeSpans
+}
+
+func (g *grouper) add(src ptrace.ResourceSpans) {
+	rk := resourceKey{schemaURL: src.SchemaUrl(), attrs: xhash.MapHash(src.Resource().Attributes())}
+	srcScope := src.ScopeSpans().At(0)
+	sk := scopeKey{
+		resource:  rk,
+		schemaURL: srcScope.SchemaUrl(),
+		name:      srcScope.Scope().Name(),
+		version:   srcScope.Scope().Version(),
+		attrs:     xhash.MapHash(srcScope.Scope().Attributes()),
+	}
+	ss, ok := g.scopes[sk]
+	if !ok {
+		rs, ok := g.resources[rk]
+		if !ok {
+			rs = g.td.ResourceSpans().AppendEmpty()
+			src.Resource().CopyTo(rs.Resource())
+			rs.SetSchemaUrl(src.SchemaUrl())
+			g.resources[rk] = rs
+		}
+		ss = rs.ScopeSpans().AppendEmpty()
+		srcScope.Scope().CopyTo(ss.Scope())
+		ss.SetSchemaUrl(srcScope.SchemaUrl())
+		g.scopes[sk] = ss
+	}
+	srcScope.Spans().MoveAndAppendTo(ss.Spans())
+}
