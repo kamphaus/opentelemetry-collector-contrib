@@ -4,6 +4,7 @@
 package state
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -136,4 +137,100 @@ func TestDecodeGarbage(t *testing.T) {
 			assert.Error(t, err, in)
 		}, in)
 	}
+}
+
+// withEnded returns the encoding of a valid record without an ended event,
+// with its ended payload replaced by ended.
+func withEnded(t *testing.T, ended []byte) []byte {
+	t.Helper()
+	b, err := EncodeRecord(NewRecord(restartSeq[0].event(t)))
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(b, &m))
+	m["ended"] = ended
+	b, err = json.Marshal(m)
+	require.NoError(t, err)
+	return b
+}
+
+func TestDecodeRecordEndedShape(t *testing.T) {
+	marshal := func(ld plog.Logs) []byte {
+		b, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
+		require.NoError(t, err)
+		return b
+	}
+	for name, tc := range map[string]struct {
+		build func(ld plog.Logs)
+		ok    bool
+	}{
+		"empty": {build: func(plog.Logs) {}, ok: true},
+		"one record": {
+			build: func(ld plog.Logs) {
+				ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			},
+			ok: true,
+		},
+		"two records": {
+			build: func(ld plog.Logs) {
+				lrs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
+				lrs.AppendEmpty()
+				lrs.AppendEmpty()
+			},
+		},
+		"empty scope then record": {
+			build: func(ld plog.Logs) {
+				sls := ld.ResourceLogs().AppendEmpty().ScopeLogs()
+				sls.AppendEmpty()
+				sls.AppendEmpty().LogRecords().AppendEmpty()
+			},
+		},
+		"two scopes": {
+			build: func(ld plog.Logs) {
+				sls := ld.ResourceLogs().AppendEmpty().ScopeLogs()
+				sls.AppendEmpty().LogRecords().AppendEmpty()
+				sls.AppendEmpty().LogRecords().AppendEmpty()
+			},
+		},
+		"empty resource then record": {
+			build: func(ld plog.Logs) {
+				ld.ResourceLogs().AppendEmpty()
+				ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			},
+		},
+		"empty resource": {
+			build: func(ld plog.Logs) { ld.ResourceLogs().AppendEmpty() },
+		},
+		"empty scope": {
+			build: func(ld plog.Logs) { ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty() },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ld := plog.NewLogs()
+			tc.build(ld)
+			var got *Record
+			var err error
+			require.NotPanics(t, func() { got, err = DecodeRecord(withEnded(t, marshal(ld))) })
+			if !tc.ok {
+				require.ErrorContains(t, err, "decode ended: want no record or exactly one")
+				return
+			}
+			require.NoError(t, err)
+			// Merging an ended event into the decoded record must not panic.
+			ev := restartSeq[len(restartSeq)-1].event(t)
+			assert.NotPanics(t, func() { got.Merge(ev, testNow) })
+		})
+	}
+}
+
+func TestDecodeRecordBadEndedPayload(t *testing.T) {
+	_, err := DecodeRecord(withEnded(t, []byte{0xff}))
+	require.ErrorContains(t, err, "decode ended")
+	assert.NotContains(t, err.Error(), "want no record")
+}
+
+func TestStoredFormatNames(t *testing.T) {
+	b, err := json.Marshal(map[string]Stamp{"k": {TS: 5, FromEnded: true}})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"k":{"ts":5,"from_ended":true}}`, string(b))
+	assert.Equal(t, lifecycle.Origin(3), lifecycle.OriginRemote)
 }

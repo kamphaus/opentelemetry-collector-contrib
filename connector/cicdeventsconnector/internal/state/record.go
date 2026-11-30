@@ -29,10 +29,10 @@ const (
 )
 
 // Stamp records which event set a value: its timestamp and whether it was an
-// ended event.
+// ended event. It is persisted: its JSON names are part of the stored format.
 type Stamp struct {
-	TS        pcommon.Timestamp
-	FromEnded bool
+	TS        pcommon.Timestamp `json:"ts"`
+	FromEnded bool              `json:"from_ended,omitempty"`
 }
 
 // replaces reports whether a value stamped s replaces one stamped cur. ok is

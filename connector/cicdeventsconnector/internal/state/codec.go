@@ -23,7 +23,8 @@ const (
 )
 
 // envelope is the stored form of a record or a tombstone. Fields not used by
-// the kind are omitted.
+// the kind are omitted. Every field has an explicit JSON name, so renaming a
+// Go field doesn't change the stored format.
 type envelope struct {
 	Version int    `json:"v"`
 	Kind    string `json:"kind"`
@@ -106,8 +107,11 @@ func DecodeRecord(b []byte) (*Record, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode ended: %w", err)
 	}
-	if n := ended.LogRecordCount(); n > 1 || (n == 1 && ended.ResourceLogs().Len() != 1) {
-		return nil, errors.New("decode ended: want at most one record")
+	// Merge and endedRecord rely on ended being empty or holding exactly one
+	// ResourceLogs, ScopeLogs and LogRecord.
+	if rls := ended.ResourceLogs(); rls.Len() != 0 && (rls.Len() != 1 || rls.At(0).ScopeLogs().Len() != 1 ||
+		rls.At(0).ScopeLogs().At(0).LogRecords().Len() != 1) {
+		return nil, errors.New("decode ended: want no record or exactly one")
 	}
 	if e.AttrStamps == nil {
 		e.AttrStamps = map[string]Stamp{}

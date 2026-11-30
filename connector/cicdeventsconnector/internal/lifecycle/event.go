@@ -58,12 +58,13 @@ const (
 // Origin is the value of otel.span.parent.origin.
 type Origin uint8
 
-// Origins.
+// Origins. The values are persisted in the stored span state: never change
+// or reuse them.
 const (
-	OriginUnknown Origin = iota // attribute absent or invalid
-	OriginNone
-	OriginLocal
-	OriginRemote
+	OriginUnknown Origin = 0 // attribute absent or invalid
+	OriginNone    Origin = 1
+	OriginLocal   Origin = 2
+	OriginRemote  Origin = 3
 )
 
 // Event is a parsed lifecycle log record.
