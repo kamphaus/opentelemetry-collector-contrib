@@ -113,7 +113,7 @@ func TestEmitAbandoned(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, pcommon.NewTimestampFromTime(t0.Add(30*time.Minute)), spans[0].EndTimestamp())
 	assert.Equal(t, ptrace.StatusCodeError, spans[0].Status().Code())
-	assert.Equal(t, "abandoned: no ended event within 30m0s", spans[0].Status().Message())
+	assert.Equal(t, "no ended event within 30m0s", spans[0].Status().Message())
 	require.NotNil(t, c.entries[spanKey(1)].Tombstone)
 	metadatatest.AssertEqualConnectorCicdeventsSpansEmitted(t, c.tt, []metricdata.DataPoint[int64]{
 		dp(1, attribute.String("outcome", "abandoned")),

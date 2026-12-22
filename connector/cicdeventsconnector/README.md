@@ -75,6 +75,24 @@ first check after start, and its real events that arrive afterwards, `ended`
 included, are dropped as `late`. Set `abandoned_timeout` longer than the longest
 outage you expect.
 
+### Abandoned spans
+
+A span without an `ended` event is emitted as abandoned `abandoned_timeout` after
+its last event, as `cicd-events.md` describes:
+
+- The end time is the collector time at which the span was declared abandoned.
+- The status is `Error` with the description `no ended event within
+  <abandoned_timeout>`, for example `no ended event within 30m0s`.
+- `error.type` is set to `abandoned`, unless an event carried `error.type`.
+- A `cicd.pipeline.result` or `cicd.pipeline.task.run.result` that an event
+  carried is kept. Otherwise the span has none, because the result isn't known.
+
+Once declared abandoned, the span stays abandoned, even if more `started` or
+`progress` events arrive, unless an `ended` event arrives before the connector
+starts sending the abandoned span; it is then emitted as an ended span after the
+grace period. An `ended` event that arrives while the abandoned span is being
+sent is lost if that send succeeds (see [Delivery](#delivery)).
+
 ## Configuration
 
 | Key | Default | Meaning |
@@ -188,15 +206,6 @@ The "Open questions" section of `docs/cicd/cicd-events.md` in
 [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382)
 leaves these questions open. This connector answers them as follows.
 
-- **End time and status of an abandoned span.** The end time is the collector
-  time at which the span was declared abandoned. The status is `Error` with the
-  description `abandoned: no ended event within <abandoned_timeout>`, for example
-  `abandoned: no ended event within 30m0s`. No attribute is added. Once declared
-  abandoned, the span stays abandoned, even if more `started` or `progress`
-  events arrive, unless an `ended` event arrives before the connector starts
-  sending the abandoned span; it is then emitted as an ended span after the
-  grace period. An `ended` event that arrives while the abandoned span is being
-  sent is lost if that send succeeds (see [Delivery](#delivery)).
 - **Resource and instrumentation scope of a rebuilt span.** They come from the
   first `ended` event, as "`ended` is final" does for the span's other fields.
   Without an `ended` event, they come from the event with the latest timestamp.
