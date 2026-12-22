@@ -46,6 +46,14 @@ Number of event fields that were invalid
 | ---- | ----------- | ---------- | --------- | --------- |
 | {field} | Sum | Int | true | Development |
 
+### otelcol_connector_cicdevents_name_fallbacks
+
+Number of spans emitted using the span type as a fallback name
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {span} | Sum | Int | true | Development |
+
 ### otelcol_connector_cicdevents_open_spans
 
 Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry

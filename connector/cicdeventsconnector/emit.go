@@ -219,6 +219,9 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 		if fallback {
 			b.fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
 		}
+		if !rec.HasName() {
+			b.fx.count(c.tb.ConnectorCicdeventsNameFallbacks)
+		}
 		for _, f := range inconsistencies {
 			b.fx.count(c.tb.ConnectorCicdeventsInconsistencies, attribute.String("field", f))
 		}

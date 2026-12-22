@@ -24,6 +24,7 @@ func TestSetupTelemetry(t *testing.T) {
 	tb.ConnectorCicdeventsEventsReceived.Add(context.Background(), 1)
 	tb.ConnectorCicdeventsInconsistencies.Add(context.Background(), 1)
 	tb.ConnectorCicdeventsInvalidFields.Add(context.Background(), 1)
+	tb.ConnectorCicdeventsNameFallbacks.Add(context.Background(), 1)
 	tb.ConnectorCicdeventsOpenSpans.Add(context.Background(), 1)
 	tb.ConnectorCicdeventsSpansEmitted.Add(context.Background(), 1)
 	tb.ConnectorCicdeventsStartTimeFallbacks.Add(context.Background(), 1)
@@ -41,6 +42,9 @@ func TestSetupTelemetry(t *testing.T) {
 		[]metricdata.DataPoint[int64]{{Value: 1}},
 		metricdatatest.IgnoreTimestamp())
 	AssertEqualConnectorCicdeventsInvalidFields(t, testTel,
+		[]metricdata.DataPoint[int64]{{Value: 1}},
+		metricdatatest.IgnoreTimestamp())
+	AssertEqualConnectorCicdeventsNameFallbacks(t, testTel,
 		[]metricdata.DataPoint[int64]{{Value: 1}},
 		metricdatatest.IgnoreTimestamp())
 	AssertEqualConnectorCicdeventsOpenSpans(t, testTel,

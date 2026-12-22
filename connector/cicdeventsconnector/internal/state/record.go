@@ -120,6 +120,12 @@ func (r *Record) HasEnded() bool {
 	return r.Ended.LogRecordCount() > 0
 }
 
+// HasName reports whether an event gave a non-empty span name. BuildSpan uses
+// the span type as the name otherwise.
+func (r *Record) HasName() bool {
+	return r.span().Name() != ""
+}
+
 func (r *Record) span() ptrace.Span {
 	return r.Draft.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 }
@@ -177,7 +183,8 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 	}
 
 	sp := r.span()
-	if ev.HasName {
+	// An empty name is no name: it must not hide one from another event.
+	if ev.HasName && ev.Name != "" {
 		changeable(FieldName, func() { sp.SetName(ev.Name) })
 	}
 	if ev.HasParent {

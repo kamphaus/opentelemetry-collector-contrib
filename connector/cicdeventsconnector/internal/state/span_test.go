@@ -164,3 +164,48 @@ func TestBuildSpanEndedAddsNoErrorType(t *testing.T) {
 	rs, _, _ := r.BuildSpan(time.Minute)
 	assert.Empty(t, builtSpan(rs).Attributes().AsRaw())
 }
+
+func TestBuildSpanNameFallback(t *testing.T) {
+	named := func(event string, ts pcommon.Timestamp, name string) in {
+		return in{name: event, ts: ts, attrs: map[string]any{lifecycle.AttrSpanName: name}}
+	}
+	tests := map[string]struct {
+		seq     []in
+		want    string
+		hasName bool
+	}{
+		"abandoned pipeline run, heartbeats only": {
+			seq:  []in{{name: lifecycle.EventPipelineRunProgress, ts: t1}, {name: lifecycle.EventPipelineRunProgress, ts: t2}},
+			want: "cicd.server.pipeline.run",
+		},
+		"abandoned task run, heartbeats only": {
+			seq:  []in{{name: lifecycle.EventTaskProgress, ts: t1}},
+			want: "cicd.pipeline.task",
+		},
+		"ended pipeline run without a name": {
+			seq:  []in{{name: lifecycle.EventPipelineRunEnded, ts: t9}},
+			want: "cicd.server.pipeline.run",
+		},
+		"ended task run with an empty name": {
+			seq:  []in{named(lifecycle.EventTaskEnded, t9, "")},
+			want: "cicd.pipeline.task",
+		},
+		"an empty name doesn't replace an earlier one": {
+			seq:  []in{named(lifecycle.EventTaskStarted, t0, "test"), named(lifecycle.EventTaskEnded, t9, "")},
+			want: "test", hasName: true,
+		},
+		"an empty name doesn't block an earlier one received later": {
+			seq:  []in{named(lifecycle.EventTaskEnded, t9, ""), named(lifecycle.EventTaskStarted, t0, "test")},
+			want: "test", hasName: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r, _ := merge(t, tt.seq, 1)
+			r.AbandonedAt = testNow
+			rs, _, _ := r.BuildSpan(time.Minute)
+			assert.Equal(t, tt.want, builtSpan(rs).Name())
+			assert.Equal(t, tt.hasName, r.HasName())
+		})
+	}
+}

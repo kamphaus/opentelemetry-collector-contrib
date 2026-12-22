@@ -245,6 +245,9 @@ leaves these questions open. This connector answers them as follows.
   kept.
 - If no event gave the start time, the earliest event timestamp is used and
   counted in `start_time_fallbacks`.
+- If no event gave a non-empty span name, for example because only heartbeats
+  arrived, the span type is used as the name, `cicd.server.pipeline.run` or
+  `cicd.pipeline.task`, and counted in `name_fallbacks`.
 - An event without a timestamp uses its observed timestamp, else the time it was
   received; in the last case, an event received again gets a new timestamp, so
   receiving it again isn't idempotent.

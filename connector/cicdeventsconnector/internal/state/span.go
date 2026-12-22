@@ -29,7 +29,8 @@ const (
 // BuildSpan returns a new ResourceSpans holding the span r describes, without
 // modifying r. startFallback is true when no event gave the start time and
 // the earliest event timestamp was used instead. inconsistencies holds
-// "start_time" when the start is after the end; both values are kept.
+// "start_time" when the start is after the end; both values are kept. If no
+// event gave the span name (see HasName), the span type is used as the name.
 //
 // A record without an ended event is built as abandoned: the caller must have
 // set AbandonedAt. If it didn't, the span is still built, with end time 0.
@@ -54,6 +55,10 @@ func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSp
 	if !r.StartKnown {
 		s.SetStartTimestamp(r.EarliestTS)
 		startFallback = true
+	}
+
+	if !r.HasName() {
+		s.SetName(lifecycle.TypeOfKind(s.Kind()).String())
 	}
 
 	if !r.HasEnded() {

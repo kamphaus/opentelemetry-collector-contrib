@@ -45,6 +45,14 @@ const (
 	TaskRun
 )
 
+// String returns the name of the span definition in the semantic conventions.
+func (t SpanType) String() string {
+	if t == PipelineRun {
+		return "cicd.server.pipeline.run"
+	}
+	return "cicd.pipeline.task"
+}
+
 // Phase is the lifecycle phase of an event.
 type Phase uint8
 
@@ -130,6 +138,15 @@ func Kind(t SpanType) ptrace.SpanKind {
 		return ptrace.SpanKindServer
 	}
 	return ptrace.SpanKindInternal
+}
+
+// TypeOfKind returns the span type whose spans have the given kind, the
+// inverse of Kind.
+func TypeOfKind(k ptrace.SpanKind) SpanType {
+	if k == ptrace.SpanKindServer {
+		return PipelineRun
+	}
+	return TaskRun
 }
 
 func eventName(lr plog.LogRecord) string {

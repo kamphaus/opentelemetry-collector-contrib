@@ -55,6 +55,14 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+    connector_cicdevents_name_fallbacks:
+      description: Number of spans emitted using the span type as a fallback name
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
     connector_cicdevents_open_spans:
       description: Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry
       unit: "{span}"

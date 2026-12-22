@@ -611,3 +611,20 @@ func TestEndedInFlightAfterFailedAbandonedEmit(t *testing.T) {
 	assert.True(t, rec.HasEnded())
 	assert.True(t, rec.AbandonedAt.IsZero(), "a span that ended in flight is not abandoned")
 }
+
+func TestEmitCountsNameFallbacks(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, progress(1), ended(2), started(3), ended(3))
+	c.sink.failNext(errDownstream)
+	c.at(t, t0, 30*time.Minute)
+	assertNoMetric(t, c, "name_fallbacks")
+
+	c.at(t, t0, 31*time.Minute)
+	names := map[pcommon.SpanID]string{}
+	for _, sp := range c.spans() {
+		names[sp.SpanID()] = sp.Name()
+	}
+	assert.Equal(t, map[pcommon.SpanID]string{{1}: "cicd.pipeline.task", {2}: "cicd.pipeline.task", {3}: "task"}, names)
+	metadatatest.AssertEqualConnectorCicdeventsNameFallbacks(t, c.tt, []metricdata.DataPoint[int64]{dp(2)}, metricdatatest.IgnoreTimestamp())
+}

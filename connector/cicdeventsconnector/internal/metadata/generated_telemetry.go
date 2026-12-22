@@ -30,6 +30,7 @@ type TelemetryBuilder struct {
 	ConnectorCicdeventsEventsReceived     metric.Int64Counter
 	ConnectorCicdeventsInconsistencies    metric.Int64Counter
 	ConnectorCicdeventsInvalidFields      metric.Int64Counter
+	ConnectorCicdeventsNameFallbacks      metric.Int64Counter
 	ConnectorCicdeventsOpenSpans          metric.Int64UpDownCounter
 	ConnectorCicdeventsSpansEmitted       metric.Int64Counter
 	ConnectorCicdeventsStartTimeFallbacks metric.Int64Counter
@@ -93,6 +94,12 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		"otelcol_connector_cicdevents_invalid_fields",
 		metric.WithDescription("Number of event fields that were invalid [Development]"),
 		metric.WithUnit("{field}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ConnectorCicdeventsNameFallbacks, err = builder.meter.Int64Counter(
+		"otelcol_connector_cicdevents_name_fallbacks",
+		metric.WithDescription("Number of spans emitted using the span type as a fallback name [Development]"),
+		metric.WithUnit("{span}"),
 	)
 	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsOpenSpans, err = builder.meter.Int64UpDownCounter(
