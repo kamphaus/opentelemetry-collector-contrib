@@ -13,4 +13,9 @@ type Tombstone struct {
 	EmittedAt time.Time
 	// Deadline is the collector time after which the tombstone may be removed.
 	Deadline time.Time
+	// Forwarded is true if the span was emitted by forwarding the exported
+	// span, and false if the connector emitted it itself, rebuilt from its
+	// events or as abandoned. Tombstones stored before the connector received
+	// exported spans don't have it, and are correctly read as false.
+	Forwarded bool
 }
