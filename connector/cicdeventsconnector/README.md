@@ -61,7 +61,7 @@ A span is emitted:
 - `ended_grace_period` after its first `ended` event arrived, so that events
   delayed in transit are still merged;
 - as an abandoned span, when no `ended` arrived within `abandoned_timeout` of the
-  span's last event.
+  span's last event, but not within `startup_grace_period` of a start.
 
 After a span is emitted, the connector keeps a tombstone for it. Events that
 arrive for an emitted span are dropped and counted as `late`, so they can't start
@@ -69,11 +69,17 @@ a second span.
 
 All timers use the collector's clock, not the event timestamps, because the
 producer's clock may be skewed and events may arrive late. The timers survive a
-restart: time while the collector is down counts toward them. After an outage
-longer than `abandoned_timeout`, every open span is emitted as abandoned on the
-first check after start, and its real events that arrive afterwards, `ended`
-included, are dropped as `late`. Set `abandoned_timeout` longer than the longest
-outage you expect.
+restart: time while the collector is down counts toward them.
+
+So that events queued upstream during an outage can still arrive, no span is
+emitted as abandoned within `startup_grace_period` of the connector's start.
+Spans with an `ended` event are emitted as usual during that time. When it is
+over, every open span without an event within `abandoned_timeout` is emitted as
+abandoned, and its real events that arrive afterwards, `ended` included, are
+dropped as `late`. The connector can't tell when the upstream queues are empty,
+so set `startup_grace_period` longer than your producers need to reconnect and
+send their backlog. A collector that restarts more often than
+`startup_grace_period` never emits abandoned spans.
 
 ## Configuration
 
@@ -82,6 +88,7 @@ outage you expect.
 | `storage` | required | Storage extension ID. Start fails if it's missing or isn't a storage extension. |
 | `ended_grace_period` | `5s` | Wait after the first `ended` before emitting, so retried events still merge. `0` emits on the next tick. |
 | `abandoned_timeout` | `30m` | Time since the last lifecycle event of any type (collector clock) before the span is emitted as abandoned. Must be > `ended_grace_period`. |
+| `startup_grace_period` | `5m` | Time after start during which no span is emitted as abandoned, so that events queued upstream during an outage can still arrive. `0` disables it. |
 | `emitted_retention` | `1h` | How long to keep a tombstone for an emitted span, so that late events are dropped instead of starting a new span. |
 
 The connector checks the deadlines once per second. Each event dropped because
@@ -99,6 +106,7 @@ connectors:
     storage: file_storage/cicd
     ended_grace_period: 5s
     abandoned_timeout: 30m
+    startup_grace_period: 5m
 service:
   extensions: [file_storage/cicd]
   pipelines:

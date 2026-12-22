@@ -51,10 +51,12 @@ type cicdConnector struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu      sync.Mutex
-	client  storage.Client
-	store   *store.Store
-	entries map[string]store.Entry
+	mu sync.Mutex
+	// startedAt is the time of Start, from which the startup grace period runs.
+	startedAt time.Time
+	client    storage.Client
+	store     *store.Store
+	entries   map[string]store.Entry
 	// retries holds the backoff state of records whose emission failed.
 	retries map[string]retryState
 	// skipped holds the undecodable keys found by Start, deleted by the next
@@ -107,6 +109,7 @@ func (c *cicdConnector) Start(ctx context.Context, host component.Host) error {
 
 	c.mu.Lock()
 	c.client, c.store, c.entries, c.skipped = client, s, entries, skippedKeys
+	c.startedAt = c.now()
 	c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, countRecords(entries))
 	c.mu.Unlock()
 

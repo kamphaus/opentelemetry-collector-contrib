@@ -27,19 +27,21 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewID(metadata.Type),
 			expected: &Config{
-				Storage:          component.MustNewID("file_storage"),
-				EndedGracePeriod: 5 * time.Second,
-				AbandonedTimeout: 30 * time.Minute,
-				EmittedRetention: time.Hour,
+				Storage:            component.MustNewID("file_storage"),
+				EndedGracePeriod:   5 * time.Second,
+				AbandonedTimeout:   30 * time.Minute,
+				StartupGracePeriod: 5 * time.Minute,
+				EmittedRetention:   time.Hour,
 			},
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "custom"),
 			expected: &Config{
-				Storage:          component.MustNewID("file_storage"),
-				EndedGracePeriod: time.Second,
-				AbandonedTimeout: 10 * time.Minute,
-				EmittedRetention: 2 * time.Hour,
+				Storage:            component.MustNewID("file_storage"),
+				EndedGracePeriod:   time.Second,
+				AbandonedTimeout:   10 * time.Minute,
+				StartupGracePeriod: 2 * time.Minute,
+				EmittedRetention:   2 * time.Hour,
 			},
 		},
 	}
@@ -80,6 +82,9 @@ func TestValidate(t *testing.T) {
 		{name: "zero emitted_retention", cfg: valid(func(c *Config) { c.EmittedRetention = 0 }), wantErr: "emitted_retention"},
 		{name: "negative emitted_retention", cfg: valid(func(c *Config) { c.EmittedRetention = -time.Second }), wantErr: "emitted_retention"},
 		{name: "negative grace period", cfg: valid(func(c *Config) { c.EndedGracePeriod = -time.Second }), wantErr: "ended_grace_period"},
+		{name: "zero startup grace period is valid", cfg: valid(func(c *Config) { c.StartupGracePeriod = 0 })},
+		{name: "startup grace period above abandoned_timeout is valid", cfg: valid(func(c *Config) { c.StartupGracePeriod = time.Hour })},
+		{name: "negative startup grace period", cfg: valid(func(c *Config) { c.StartupGracePeriod = -time.Second }), wantErr: "startup_grace_period"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

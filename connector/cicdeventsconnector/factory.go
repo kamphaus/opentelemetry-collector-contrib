@@ -26,9 +26,10 @@ func NewFactory() connector.Factory {
 
 func createDefaultConfig() component.Config {
 	return &Config{
-		EndedGracePeriod: 5 * time.Second,
-		AbandonedTimeout: 30 * time.Minute,
-		EmittedRetention: time.Hour,
+		EndedGracePeriod:   5 * time.Second,
+		AbandonedTimeout:   30 * time.Minute,
+		StartupGracePeriod: 5 * time.Minute,
+		EmittedRetention:   time.Hour,
 	}
 }
 

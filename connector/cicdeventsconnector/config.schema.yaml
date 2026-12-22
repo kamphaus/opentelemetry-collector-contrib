@@ -13,6 +13,10 @@ properties:
     description: EndedGracePeriod is how long to wait after an ended event before emitting the span.
     type: string
     format: duration
+  startup_grace_period:
+    description: StartupGracePeriod is how long after start no span is emitted as abandoned, so that events queued upstream while the collector was down can still arrive.
+    type: string
+    format: duration
   storage:
     description: Storage is the ID of the storage extension used to persist span state.
     type: string

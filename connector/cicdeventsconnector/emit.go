@@ -273,10 +273,15 @@ func (c *cicdConnector) nextRetry(key string, now time.Time) retryState {
 // abandoned for the first time is returned as a clone with AbandonedAt set,
 // leaving rec unchanged until the commit succeeds. Once AbandonedAt is set,
 // the record stays due as abandoned until it is emitted or an ended event
-// makes it an ended span.
+// makes it an ended span. No record is due as abandoned during the startup
+// grace period, even if AbandonedAt was set before a restart: its ended event
+// may be queued upstream.
 func (c *cicdConnector) dueRecord(rec *state.Record, now time.Time) (*state.Record, bool) {
 	if rec.HasEnded() {
 		return rec, !now.Before(rec.EndedAt.Add(c.cfg.EndedGracePeriod))
+	}
+	if now.Before(c.startedAt.Add(c.cfg.StartupGracePeriod)) {
+		return nil, false
 	}
 	if !rec.AbandonedAt.IsZero() {
 		return rec, true

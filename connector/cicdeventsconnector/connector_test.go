@@ -193,6 +193,9 @@ func (s *testSink) callCount() int {
 	return s.calls
 }
 
+// testStartTime is the default start time of the manual clock.
+var testStartTime = time.Unix(1_000_000, 0).UTC()
+
 type testConn struct {
 	*cicdConnector
 	sink  *testSink
@@ -211,11 +214,23 @@ func testConfig() *Config {
 // fixed time. Its ticker never fires, so tests call tick directly.
 func newTestConnector(t *testing.T, cfg *Config, st *testStorage) *testConn {
 	t.Helper()
-	return startTestConnector(t, cfg, st, time.Duration(math.MaxInt64))
+	return newTestConnectorAt(t, cfg, st, testStartTime)
+}
+
+// newTestConnectorAt is newTestConnector with the manual clock set to start,
+// e.g. to restart a connector after a downtime.
+func newTestConnectorAt(t *testing.T, cfg *Config, st *testStorage, start time.Time) *testConn {
+	t.Helper()
+	return startTestConnectorAt(t, cfg, st, time.Duration(math.MaxInt64), start)
 }
 
 // startTestConnector is newTestConnector with the given tick interval.
 func startTestConnector(t *testing.T, cfg *Config, st *testStorage, interval time.Duration) *testConn {
+	t.Helper()
+	return startTestConnectorAt(t, cfg, st, interval, testStartTime)
+}
+
+func startTestConnectorAt(t *testing.T, cfg *Config, st *testStorage, interval time.Duration, start time.Time) *testConn {
 	t.Helper()
 	tt := componenttest.NewTelemetry()
 	t.Cleanup(func() { require.NoError(t, tt.Shutdown(context.WithoutCancel(t.Context()))) })
@@ -226,7 +241,7 @@ func startTestConnector(t *testing.T, cfg *Config, st *testStorage, interval tim
 	c, err := newConnector(set, cfg, sink)
 	require.NoError(t, err)
 	c.interval = interval
-	clk := &clock{t: time.Unix(1_000_000, 0).UTC()}
+	clk := &clock{t: start}
 	c.now = clk.Now
 	host := storagetest.NewStorageHost().WithExtension(cfg.Storage, st)
 	require.NoError(t, c.Start(t.Context(), host))

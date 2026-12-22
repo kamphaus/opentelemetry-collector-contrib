@@ -19,6 +19,8 @@ type Config struct {
 	EndedGracePeriod time.Duration `mapstructure:"ended_grace_period"`
 	// AbandonedTimeout is how long a span may stay open without an ended event before it is emitted as abandoned.
 	AbandonedTimeout time.Duration `mapstructure:"abandoned_timeout"`
+	// StartupGracePeriod is how long after start no span is emitted as abandoned, so that events queued upstream while the collector was down can still arrive.
+	StartupGracePeriod time.Duration `mapstructure:"startup_grace_period"`
 	// EmittedRetention is how long to remember emitted spans to deduplicate late events.
 	EmittedRetention time.Duration `mapstructure:"emitted_retention"`
 
@@ -36,6 +38,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AbandonedTimeout <= c.EndedGracePeriod {
 		errs = append(errs, fmt.Errorf("abandoned_timeout (%s) must be greater than ended_grace_period (%s)", c.AbandonedTimeout, c.EndedGracePeriod))
+	}
+	if c.StartupGracePeriod < 0 {
+		errs = append(errs, fmt.Errorf("startup_grace_period must not be negative, got %s", c.StartupGracePeriod))
 	}
 	if c.EmittedRetention <= 0 {
 		errs = append(errs, fmt.Errorf("emitted_retention must be greater than 0, got %s", c.EmittedRetention))
