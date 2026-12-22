@@ -538,3 +538,20 @@ func TestExportedPipelineRunEndsRun(t *testing.T) {
 func TestCapabilities(t *testing.T) {
 	assert.False(t, newTestConnector(t, testConfig(), newTestStorage()).traces().Capabilities().MutatesData)
 }
+
+// TestExportedSpanAfterUnsavedEmission documents at-least-once delivery: when
+// the tombstone of an emitted span can't be written, the span still counts as
+// open, so its exported span is forwarded too.
+func TestExportedSpanAfterUnsavedEmission(t *testing.T) {
+	st := newTestStorage()
+	c := newTestConnector(t, testConfig(), st)
+	t0 := c.clock.Now()
+	c.consume(t, started(1), ended(1))
+	st.client.setBatchErr(errBatch)
+	c.at(t, t0, 5*time.Second)
+	st.client.setBatchErr(nil)
+	c.consumeSpans(t, exportedTask(1))
+	c.at(t, t0, time.Minute)
+	assertSpansEmitted(t, c, map[string]int64{"ended": 1, "exported": 1})
+	assertDropped(t, c, 0, 0)
+}

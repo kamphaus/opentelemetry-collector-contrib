@@ -24,7 +24,9 @@
 
 The CI/CD events connector rebuilds CI/CD pipeline run and pipeline task run
 spans from their lifecycle events. It receives the events on a logs pipeline and
-emits the rebuilt spans on a traces pipeline.
+emits the rebuilt spans on a traces pipeline. Optionally, it also receives the
+exported spans on a traces pipeline, and uses them as the end signal instead of
+rebuilding those spans (see [Exported spans](#exported-spans)).
 
 This component is a prototype for the CI/CD span lifecycle events proposed in
 [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382)
@@ -57,7 +59,7 @@ Each merge is written to the storage extension before `ConsumeLogs` returns, so
 an acknowledged event is not lost when the collector restarts. If the write
 fails, `ConsumeLogs` returns the error and the upstream can retry the batch.
 
-A span is emitted:
+Without exported spans, a span is emitted:
 
 - `ended_grace_period` after its first `ended` event arrived, so that events
   delayed in transit are still merged;
@@ -65,8 +67,8 @@ A span is emitted:
   span's last event.
 
 After a span is emitted, the connector keeps a tombstone for it. Events that
-arrive for an emitted span are dropped and counted as `late`, so they can't start
-a second span.
+arrive for an emitted span are dropped and counted as `late` in
+`events_dropped`, so they can't start a second span.
 
 All timers use the collector's clock, not the event timestamps, because the
 producer's clock may be skewed and events may arrive late. The timers survive a
@@ -76,10 +78,45 @@ first check after start, and its real events that arrive afterwards, `ended`
 included, are dropped as `late`. Set `abandoned_timeout` longer than the longest
 outage you expect.
 
+### Exported spans
+
+The instrumentation exports the pipeline run and task run spans as usual, in
+addition to the lifecycle events. If the connector is also an exporter of a
+traces pipeline, it forwards every span it receives there, and matches the
+exported CI/CD spans to the events by trace ID and span ID:
+
+| The exported span arrives | Result |
+| --- | --- |
+| before the connector emitted the span | It is forwarded with its links, span events and all attributes, and ends the span: the span isn't also emitted as rebuilt or abandoned. |
+| before any event of the span | It is forwarded, and the events that arrive afterwards are dropped as `late`. |
+| after the connector emitted the span, rebuilt or as abandoned | It is dropped and counted as `late` in `spans_dropped`. |
+| again, for example after an upstream retry | It is forwarded again. |
+
+With this input, `ended` isn't needed for spans that are exported. It is still
+used if it arrives, so spans that are never exported, for example after a
+takeover, are rebuilt from it. When both arrive, the first one that completes
+the span wins: the exported span if it arrives within `ended_grace_period`,
+otherwise the rebuilt one. The `late` count of `events_dropped` then includes
+every `ended` that arrives after its exported span, which is expected.
+
+OTLP doesn't carry the span type. A span that no event announced yet is
+recognized by the kind and the required attributes of its definition in
+`docs/cicd/cicd-spans.md`:
+
+| Span | Kind | Required attributes |
+| --- | --- | --- |
+| Pipeline run | `SERVER` | `cicd.pipeline.result` |
+| Pipeline task run | `INTERNAL` | `cicd.pipeline.task.name`, `cicd.pipeline.task.run.id`, `cicd.pipeline.task.run.result`, `cicd.pipeline.task.run.url.full` |
+
+A CI/CD span with another kind, or without one of these attributes, is only
+recognized if one of its events arrived first. Otherwise it is forwarded like an
+unrelated span, and events that arrive later start a second span. Spans that
+aren't CI/CD spans are always forwarded unchanged and leave no state.
+
 ### Abandoned spans
 
 A span without an `ended` event is emitted as abandoned `abandoned_timeout` after
-its last event, as `cicd-events.md` describes:
+its last event, unless its exported span arrived, as `cicd-events.md` describes:
 
 - The end time is the collector time at which the span was declared abandoned.
 - The status is `Error` with the description `no ended event within
@@ -94,21 +131,25 @@ starts sending the abandoned span; it is then emitted as an ended span after the
 grace period. An `ended` event that arrives while the abandoned span is being
 sent is lost if that send succeeds (see [Delivery](#delivery)).
 
+An exported span that arrives after its span was emitted as abandoned is dropped,
+so its result, links and span events are lost. Set `abandoned_timeout` well above
+the outages and export delays you expect, for events and spans.
+
 ## Configuration
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `storage` | required | Storage extension ID. Start fails if it's missing or isn't a storage extension. |
-| `ended_grace_period` | `5s` | Wait after the first `ended` before emitting, so retried events still merge. `0` emits on the next tick. |
+| `ended_grace_period` | `5s` | Wait after the first `ended` before emitting, so retried events still merge and the exported span can still replace the rebuilt one. `0` emits on the next tick. |
 | `abandoned_timeout` | `30m` | Time since the last lifecycle event of any type (collector clock) before the span is emitted as abandoned. Must be > `ended_grace_period`. |
 | `emitted_retention` | `1h` | How long to keep a tombstone for an emitted span, so that late events are dropped instead of starting a new span. |
 
-The connector checks the deadlines once per second. Each event dropped because
-of a tombstone moves the tombstone's deadline to now + `emitted_retention`, so a
-span that was emitted as abandoned but keeps sending heartbeats can't start a
-second span.
+The connector checks the deadlines once per second. Each event or exported span
+dropped because of a tombstone moves the tombstone's deadline to now +
+`emitted_retention`, so a span that was emitted as abandoned but keeps sending
+heartbeats can't start a second span.
 
-Example:
+Example that rebuilds the spans from the events only:
 
 ```yaml
 extensions:
@@ -125,14 +166,43 @@ service:
     traces/cicd: { receivers: [cicdevents], exporters: [otlp] }
 ```
 
+Example that also uses the exported spans:
+
+```yaml
+extensions:
+  file_storage/cicd: { directory: /var/lib/otelcol/cicd }
+connectors:
+  cicdevents:
+    storage: file_storage/cicd
+    ended_grace_period: 30s
+    abandoned_timeout: 2h
+service:
+  extensions: [file_storage/cicd]
+  pipelines:
+    logs/cicd:  { receivers: [otlp], exporters: [cicdevents] }
+    traces/in:  { receivers: [otlp], exporters: [cicdevents] }
+    traces/out: { receivers: [cicdevents], exporters: [otlp] }
+```
+
+`traces/out` receives every span of `traces/in`, so don't also export `traces/in`
+to the same backend. Both inputs must use the same connector ID: connectors with
+different IDs don't share their state.
+
+If the producer emits `ended` too, set `ended_grace_period` above the delay with
+which the exported spans arrive. SDKs batch spans for up to 5s by default, and
+logs for only 1s, so with the default grace period a slow or retried span export
+arrives after the span was rebuilt, and is dropped with its links and span
+events.
+
 ## Deployment
 
 ### Several collector instances
 
-The connector must receive every event of a span. With several instances, route
-the events so that all events of a trace reach the same instance, for example
-with the [`loadbalancing` exporter](../../exporter/loadbalancingexporter) in a
-first tier of collectors:
+The connector must receive every event of a span, and its exported span if that
+is used as the end signal. With several instances, route both signals so that
+everything of a trace reaches the same instance, for example with the
+[`loadbalancing` exporter](../../exporter/loadbalancingexporter) in a first tier
+of collectors:
 
 ```yaml
 exporters:
@@ -149,15 +219,31 @@ service:
     logs:
       receivers: [otlp]
       exporters: [loadbalancing]
+    traces: # only if the exported spans are used
+      receivers: [otlp]
+      exporters: [loadbalancing]
 ```
+
+Set `routing_key: traceID` for both signals: it is the default for spans, but
+logs are routed by `service` by default. Both must also resolve to the same
+endpoints. With a dynamic resolver (`dns`, `k8s`, `aws_cloud_map`), matching is
+best effort while the endpoints change: the exported span can reach another
+instance than the events, for example during a rollout. It is then forwarded
+there, and the instance with the events emits the span a second time, as
+abandoned or rebuilt.
 
 ### Dropping the normally exported spans
 
 The instrumentation still exports the pipeline run and task run spans as usual,
-so a deployment that also rebuilds them gets each span twice. Drop the exported
-spans with the [`filter` processor](../../processor/filterprocessor), selecting
-only the instrumentation scope that emits the lifecycle events, so that spans of
-other instrumentation are kept:
+so a deployment that rebuilds them without passing the exported spans through the
+connector gets each span twice. If you use the exported spans as the end signal,
+don't drop them: no filter that drops them may sit before the connector, in the
+SDK or in a Collector.
+
+Otherwise, drop them with the
+[`filter` processor](../../processor/filterprocessor), selecting only the
+instrumentation scope that emits the lifecycle events, so that spans of other
+instrumentation are kept:
 
 ```yaml
 processors:
@@ -177,10 +263,10 @@ the connector: the rebuilt spans carry the same instrumentation scope.
 
 ## Delivery
 
-Delivery is at-least-once. A span is replaced by its tombstone only after the
-next consumer accepted it, or rejected it with a permanent error (then the span
-is dropped and logged). Other errors are retried with an exponential backoff
-from 1s to 1m. A span can therefore be emitted twice:
+Delivery is at-least-once. A rebuilt or abandoned span is replaced by its
+tombstone only after the next consumer accepted it, or rejected it with a
+permanent error (then the span is dropped and logged). Other errors are retried
+with an exponential backoff from 1s to 1m. A span can therefore be emitted twice:
 
 - when the collector crashes, or the storage write fails, after the next consumer
   accepted the span and before the tombstone is written;
@@ -193,7 +279,27 @@ state, but if the send succeeds the span is replaced by its tombstone and those
 events are lost. They aren't in the emitted span and aren't counted in any
 metric. This includes an `ended` event for a span being sent as abandoned.
 
+For exported spans:
+
+- If the next consumer returns an error, `ConsumeTraces` returns it and the state
+  is left as it was, so that the upstream can retry the batch. If it doesn't, or
+  the error is permanent, the span stays open and is emitted from its events
+  later.
+- If the spans were forwarded but their tombstones can't be written to storage,
+  `ConsumeTraces` logs the error, counts it in `storage_errors` and succeeds:
+  returning it would make the upstream resend the whole batch. The connector
+  keeps the tombstones in memory and retries the write every second and on
+  shutdown. Only if the collector crashes before a write succeeds, a span can be
+  emitted a second time, as abandoned or rebuilt.
+- While the connector is sending a span itself, a batch with the exported span of
+  it waits for the outcome. The exported span is dropped as `late` if that send
+  succeeds, and forwarded if it fails.
+- If a rebuilt or abandoned span was accepted but its tombstone couldn't be
+  written, the exported span is still forwarded, so both come out.
+
 ## What a rebuilt span lacks
+
+This doesn't apply to forwarded exported spans, which are complete.
 
 No lifecycle event carries span events, links, or dropped attribute, event and
 link counts, so the rebuilt span has none. It only has the attributes the
@@ -201,11 +307,12 @@ producer put on the events: attributes that other code set on the span are
 missing. See the "What a rebuilt span lacks" section of `docs/cicd/cicd-events.md`
 in [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382).
 
-## Decisions on the semantic conventions' open questions
+## Choices within the semantic conventions
 
-The "Open questions" section of `docs/cicd/cicd-events.md` in
+`docs/cicd/cicd-events.md` in
 [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382)
-leaves these questions open. This connector answers them as follows.
+leaves some choices to the consumer or lists them as open questions. This
+connector handles them as follows.
 
 - **Resource and instrumentation scope of a rebuilt span.** They come from the
   first `ended` event, as "`ended` is final" does for the span's other fields.
@@ -217,7 +324,9 @@ leaves these questions open. This connector answers them as follows.
   for a key both carry) is ignored and counted as `conflicting_ended`. A later
   `ended` that only carries extra keys, for example from a producer that took
   over and re-emits `ended`, doesn't differ: its extra keys are merged with
-  `ended` priority.
+  `ended` priority. This includes `otel.status_code`, which deviates from the
+  current text: there, an `ended` without it counts as carrying `UNSET`, so a
+  later one with a status code differs and is ignored.
 - **Grace period after `ended`.** Configurable with `ended_grace_period`. The
   connector doesn't use a heartbeat interval; `abandoned_timeout` must be set
   longer than the producer's heartbeat interval.
@@ -267,8 +376,8 @@ The connector's own metrics are listed in [documentation.md](documentation.md).
 
 The connector keeps the merged state of every open span, and a tombstone for
 every recently emitted span, in memory and in the configured storage extension,
-so open spans survive a restart. All lifecycle events of a span must be sent to
-the same collector instance; otherwise each instance rebuilds an incomplete span
+so open spans survive a restart. All lifecycle events of a span, and its exported
+span if used, must be sent to the same collector instance; otherwise each instance rebuilds an incomplete span
 from the events it received. See
 [Several collector instances](#several-collector-instances) for routing. See also
 [Statefulness](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/standard-warnings.md#statefulness).
@@ -277,7 +386,11 @@ from the events it received. See
 
 - Every open span and every tombstone is held in memory and in storage, and the
   storage index of all span keys is a single entry. This suits thousands of
-  concurrent runs, not unbounded numbers of spans.
+  concurrent runs, not unbounded numbers of spans. With exported spans, every
+  CI/CD span leaves a tombstone, also if its producer emits no lifecycle events.
+- The connector's metrics carry the attributes of the logs input
+  (`otelcol.signal` is `logs`), also for the exported spans, unless it only has a
+  traces input.
 - Only the six CI/CD event names are handled; generic span lifecycle events
   ([semantic-conventions#2133](https://github.com/open-telemetry/semantic-conventions/issues/2133))
   are not.
