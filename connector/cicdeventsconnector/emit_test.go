@@ -113,7 +113,7 @@ func TestEmitAbandoned(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, pcommon.NewTimestampFromTime(t0.Add(30*time.Minute)), spans[0].EndTimestamp())
 	assert.Equal(t, ptrace.StatusCodeError, spans[0].Status().Code())
-	assert.Equal(t, "abandoned: no ended event within 30m0s", spans[0].Status().Message())
+	assert.Equal(t, "no ended event within 30m0s", spans[0].Status().Message())
 	require.NotNil(t, c.entries[spanKey(1)].Tombstone)
 	metadatatest.AssertEqualConnectorCicdeventsSpansEmitted(t, c.tt, []metricdata.DataPoint[int64]{
 		dp(1, attribute.String("outcome", "abandoned")),
@@ -610,4 +610,21 @@ func TestEndedInFlightAfterFailedAbandonedEmit(t *testing.T) {
 	require.NotNil(t, rec)
 	assert.True(t, rec.HasEnded())
 	assert.True(t, rec.AbandonedAt.IsZero(), "a span that ended in flight is not abandoned")
+}
+
+func TestEmitCountsNameFallbacks(t *testing.T) {
+	c := newTestConnector(t, testConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, progress(1), ended(2), started(3), ended(3))
+	c.sink.failNext(errDownstream)
+	c.at(t, t0, 30*time.Minute)
+	assertNoMetric(t, c, "name_fallbacks")
+
+	c.at(t, t0, 31*time.Minute)
+	names := map[pcommon.SpanID]string{}
+	for _, sp := range c.spans() {
+		names[sp.SpanID()] = sp.Name()
+	}
+	assert.Equal(t, map[pcommon.SpanID]string{{1}: "cicd.pipeline.task", {2}: "cicd.pipeline.task", {3}: "task"}, names)
+	metadatatest.AssertEqualConnectorCicdeventsNameFallbacks(t, c.tt, []metricdata.DataPoint[int64]{dp(2)}, metricdatatest.IgnoreTimestamp())
 }

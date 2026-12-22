@@ -4,6 +4,7 @@
 package lifecycle
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -291,4 +292,42 @@ func TestParseValidValues(t *testing.T) {
 	lr = newRecord(EventTaskStarted, func(lr plog.LogRecord) { lr.Attributes().PutStr(AttrSpanParentOrigin, "local") })
 	ev, _, _, _ = parse(t, lr, 0)
 	assert.Equal(t, OriginLocal, ev.ParentOrigin)
+}
+
+func TestIsExportedSpan(t *testing.T) {
+	task := map[string]any{
+		"cicd.pipeline.task.name":         "test",
+		"cicd.pipeline.task.run.id":       "7",
+		"cicd.pipeline.task.run.result":   "success",
+		"cicd.pipeline.task.run.url.full": "https://ci.example.com/runs/7",
+	}
+	without := func(key string) map[string]any {
+		m := maps.Clone(task)
+		delete(m, key)
+		return m
+	}
+	tests := map[string]struct {
+		kind  ptrace.SpanKind
+		attrs map[string]any
+		want  bool
+	}{
+		"pipeline run":                     {ptrace.SpanKindServer, map[string]any{"cicd.pipeline.result": "success"}, true},
+		"pipeline run of another kind":     {ptrace.SpanKindInternal, map[string]any{"cicd.pipeline.result": "success"}, false},
+		"server span without a result":     {ptrace.SpanKindServer, map[string]any{"http.route": "/"}, false},
+		"task run":                         {ptrace.SpanKindInternal, task, true},
+		"task run of another kind":         {ptrace.SpanKindClient, task, false},
+		"task run without its name":        {ptrace.SpanKindInternal, without("cicd.pipeline.task.name"), false},
+		"task run without its run ID":      {ptrace.SpanKindInternal, without("cicd.pipeline.task.run.id"), false},
+		"task run without its result":      {ptrace.SpanKindInternal, without("cicd.pipeline.task.run.result"), false},
+		"task run without its URL":         {ptrace.SpanKindInternal, without("cicd.pipeline.task.run.url.full"), false},
+		"internal span without attributes": {ptrace.SpanKindInternal, nil, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			sp := ptrace.NewSpan()
+			sp.SetKind(tt.kind)
+			require.NoError(t, sp.Attributes().FromRaw(tt.attrs))
+			assert.Equal(t, tt.want, IsExportedSpan(sp))
+		})
+	}
 }

@@ -20,10 +20,17 @@ const (
 	spanFlagsIsRemote  uint32 = 0x200
 )
 
+// error.type is set to abandoned on an abandoned span if no event carried it.
+const (
+	attrErrorType      = "error.type"
+	errorTypeAbandoned = "abandoned"
+)
+
 // BuildSpan returns a new ResourceSpans holding the span r describes, without
 // modifying r. startFallback is true when no event gave the start time and
 // the earliest event timestamp was used instead. inconsistencies holds
-// "start_time" when the start is after the end; both values are kept.
+// "start_time" when the start is after the end; both values are kept. If no
+// event gave the span name (see HasName), the span type is used as the name.
 //
 // A record without an ended event is built as abandoned: the caller must have
 // set AbandonedAt. If it didn't, the span is still built, with end time 0.
@@ -50,6 +57,10 @@ func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSp
 		startFallback = true
 	}
 
+	if !r.HasName() {
+		s.SetName(lifecycle.TypeOfKind(s.Kind()).String())
+	}
+
 	if !r.HasEnded() {
 		if r.AbandonedAt.IsZero() {
 			s.SetEndTimestamp(0)
@@ -57,7 +68,12 @@ func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSp
 			s.SetEndTimestamp(pcommon.NewTimestampFromTime(r.AbandonedAt))
 		}
 		s.Status().SetCode(ptrace.StatusCodeError)
-		s.Status().SetMessage("abandoned: no ended event within " + abandonedTimeout.String())
+		s.Status().SetMessage("no ended event within " + abandonedTimeout.String())
+		// The result isn't known, so it is kept if an event carried it and
+		// never added.
+		if _, ok := s.Attributes().Get(attrErrorType); !ok {
+			s.Attributes().PutStr(attrErrorType, errorTypeAbandoned)
+		}
 	}
 
 	if s.StartTimestamp() > s.EndTimestamp() {

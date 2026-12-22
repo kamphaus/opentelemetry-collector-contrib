@@ -2,7 +2,8 @@
 # event, on the collector clock. The test feeds every event at collector time
 # 1700003700s, so the span ends at 1700003700s + 30m. Resource and scope come
 # from the event with the latest timestamp (controller B). Flags: sampled (0x1) and
-# HAS_IS_REMOTE (0x100), since the parent is local.
+# HAS_IS_REMOTE (0x100), since the parent is local. error.type is set because no
+# event carried one, and the result stays absent because it isn't known.
 resourceSpans:
   - resource:
       attributes:
@@ -35,6 +36,9 @@ resourceSpans:
               - key: cicd.pipeline.task.run.url.full
                 value:
                   stringValue: https://ci.example.com/runs/7
+              - key: error.type
+                value:
+                  stringValue: abandoned
             status:
               code: 2
-              message: "abandoned: no ended event within 30m0s"
+              message: "no ended event within 30m0s"

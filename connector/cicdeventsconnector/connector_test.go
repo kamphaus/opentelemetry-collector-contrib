@@ -204,9 +204,12 @@ type testConn struct {
 	logs  *observer.ObservedLogs
 }
 
+// testConfig returns the default config with the storage and the grace period
+// that the tests' timings are based on.
 func testConfig() *Config {
 	cfg := createDefaultConfig().(*Config)
 	cfg.Storage = testStorageID
+	cfg.EndedGracePeriod = 5 * time.Second
 	return cfg
 }
 

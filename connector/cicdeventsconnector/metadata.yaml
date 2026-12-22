@@ -4,7 +4,7 @@ display_name: CI/CD Events Connector
 status:
   class: connector
   stability:
-    development: [logs_to_traces]
+    development: [logs_to_traces, traces_to_traces]
   distributions: []
   warnings: [Statefulness]
   codeowners:
@@ -55,6 +55,14 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
+    connector_cicdevents_name_fallbacks:
+      description: Number of spans emitted using the span type as a fallback name
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
     connector_cicdevents_open_spans:
       description: Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry
       unit: "{span}"
@@ -63,8 +71,16 @@ telemetry:
       sum:
         value_type: int
         monotonic: false
+    connector_cicdevents_spans_dropped:
+      description: Number of exported spans dropped because the connector had already emitted the span, rebuilt from its events or as abandoned
+      unit: "{span}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
     connector_cicdevents_spans_emitted:
-      description: Number of spans emitted
+      description: Number of pipeline run and task run spans emitted, rebuilt from their events (outcome ended or abandoned) or forwarded as exported (outcome exported)
       unit: "{span}"
       enabled: true
       stability: development

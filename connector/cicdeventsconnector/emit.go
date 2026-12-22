@@ -32,7 +32,33 @@ const (
 const (
 	outcomeEnded     = "ended"
 	outcomeAbandoned = "abandoned"
+	outcomeExported  = "exported"
 )
+
+// emission holds the spans that the emitter is sending.
+type emission struct {
+	keys map[string]struct{}
+	// done is closed when the outcome was applied to the state.
+	done chan struct{}
+}
+
+func newEmission(keys []string) *emission {
+	e := &emission{keys: make(map[string]struct{}, len(keys)), done: make(chan struct{})}
+	for _, k := range keys {
+		e.keys[k] = struct{}{}
+	}
+	return e
+}
+
+func (e *emission) hasAny(spans []exportedSpan) bool {
+	if e == nil {
+		return false
+	}
+	return slices.ContainsFunc(spans, func(sp exportedSpan) bool {
+		_, ok := e.keys[sp.key]
+		return ok
+	})
+}
 
 // retryState is the backoff state of a record whose emission failed.
 type retryState struct {
@@ -69,14 +95,17 @@ func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 }
 
 // tick emits the due spans in one ConsumeTraces call, then writes their
-// tombstones, the abandon times of newly abandoned records, and the removal of
-// expired tombstones and undecodable keys in one storage commit.
+// tombstones, the abandon times of newly abandoned records, the entries that
+// ConsumeTraces couldn't write, and the removal of expired tombstones and
+// undecodable keys in one storage commit.
 //
 // c.mu is released during ConsumeTraces, so that a slow downstream doesn't
 // block ConsumeLogs. Only the emitter goroutine calls tick, so ticks never
 // overlap. Events merged into a span while it is in flight are not part of
 // the emitted span: on acceptance it is tombstoned whatever its record
-// became, and later events are dropped as late.
+// became, and later events are dropped as late. ConsumeTraces waits for the
+// outcome before it handles the exported span of a span in flight, and tick
+// skips the spans whose exported span is being forwarded.
 //
 // If the commit fails, the records and tombstones are left as before it, so
 // spans accepted downstream may be emitted again (at-least-once), and every
@@ -101,10 +130,15 @@ func (c *cicdConnector) tick(ctx context.Context) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.emitting != nil {
+		// Waiting ConsumeTraces calls go on once c.mu is released.
+		close(c.emitting.done)
+		c.emitting = nil
+	}
 	if c.store == nil {
 		return
 	}
-	puts := map[string]store.Entry{}
+	puts := c.unsavedEntries()
 	var retries map[string]retryState
 	if accepted {
 		for _, k := range b.due {
@@ -128,6 +162,9 @@ func (c *cicdConnector) tick(ctx context.Context) {
 		}
 	}
 	deletes := c.collectDeletes(now)
+	for _, k := range deletes {
+		delete(puts, k)
+	}
 
 	if len(puts) > 0 || len(deletes) > 0 {
 		// The commit must not be skipped once Shutdown cancels ctx, e.g.
@@ -146,22 +183,13 @@ func (c *cicdConnector) tick(ctx context.Context) {
 		}
 	}
 
-	var closed int64
-	for k, e := range puts {
-		if e.Tombstone != nil {
-			closed++
-			delete(c.retries, k)
-		}
-	}
-	maps.Copy(c.entries, puts)
+	c.applyPuts(ctx, puts)
 	for _, k := range deletes {
 		delete(c.entries, k)
+		delete(c.unsaved, k)
 	}
 	maps.Copy(c.retries, retries)
 	c.skipped = nil
-	if closed > 0 {
-		c.tb.ConnectorCicdeventsOpenSpans.Add(ctx, -closed)
-	}
 }
 
 // batch holds the spans of one tick, built under c.mu and emitted without it.
@@ -190,6 +218,9 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 		if e.Record == nil {
 			continue
 		}
+		if c.forwarding[k] > 0 {
+			continue
+		}
 		if r, ok := c.retries[k]; ok && now.Before(r.next) {
 			continue
 		}
@@ -204,6 +235,9 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 		b.due = append(b.due, k)
 	}
 	slices.Sort(b.due)
+	if len(b.due) > 0 {
+		c.emitting = newEmission(b.due)
+	}
 
 	b.td = ptrace.NewTraces()
 	g := grouper{td: b.td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
@@ -218,6 +252,9 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 		b.fx.count(c.tb.ConnectorCicdeventsSpansEmitted, attribute.String("outcome", outcome))
 		if fallback {
 			b.fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
+		}
+		if !rec.HasName() {
+			b.fx.count(c.tb.ConnectorCicdeventsNameFallbacks)
 		}
 		for _, f := range inconsistencies {
 			b.fx.count(c.tb.ConnectorCicdeventsInconsistencies, attribute.String("field", f))

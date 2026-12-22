@@ -30,7 +30,9 @@ type TelemetryBuilder struct {
 	ConnectorCicdeventsEventsReceived     metric.Int64Counter
 	ConnectorCicdeventsInconsistencies    metric.Int64Counter
 	ConnectorCicdeventsInvalidFields      metric.Int64Counter
+	ConnectorCicdeventsNameFallbacks      metric.Int64Counter
 	ConnectorCicdeventsOpenSpans          metric.Int64UpDownCounter
+	ConnectorCicdeventsSpansDropped       metric.Int64Counter
 	ConnectorCicdeventsSpansEmitted       metric.Int64Counter
 	ConnectorCicdeventsStartTimeFallbacks metric.Int64Counter
 	ConnectorCicdeventsStorageErrors      metric.Int64Counter
@@ -95,15 +97,27 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		metric.WithUnit("{field}"),
 	)
 	errs = errors.Join(errs, err)
+	builder.ConnectorCicdeventsNameFallbacks, err = builder.meter.Int64Counter(
+		"otelcol_connector_cicdevents_name_fallbacks",
+		metric.WithDescription("Number of spans emitted using the span type as a fallback name [Development]"),
+		metric.WithUnit("{span}"),
+	)
+	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsOpenSpans, err = builder.meter.Int64UpDownCounter(
 		"otelcol_connector_cicdevents_open_spans",
 		metric.WithDescription("Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry [Development]"),
 		metric.WithUnit("{span}"),
 	)
 	errs = errors.Join(errs, err)
+	builder.ConnectorCicdeventsSpansDropped, err = builder.meter.Int64Counter(
+		"otelcol_connector_cicdevents_spans_dropped",
+		metric.WithDescription("Number of exported spans dropped because the connector had already emitted the span, rebuilt from its events or as abandoned [Development]"),
+		metric.WithUnit("{span}"),
+	)
+	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsSpansEmitted, err = builder.meter.Int64Counter(
 		"otelcol_connector_cicdevents_spans_emitted",
-		metric.WithDescription("Number of spans emitted [Development]"),
+		metric.WithDescription("Number of pipeline run and task run spans emitted, rebuilt from their events (outcome ended or abandoned) or forwarded as exported (outcome exported) [Development]"),
 		metric.WithUnit("{span}"),
 	)
 	errs = errors.Join(errs, err)

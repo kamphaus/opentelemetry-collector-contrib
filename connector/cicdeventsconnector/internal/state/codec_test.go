@@ -241,3 +241,25 @@ func TestStoredFormatNames(t *testing.T) {
 	require.NoError(t, json.Unmarshal(b, &m))
 	assert.Equal(t, float64(3), m["origin"])
 }
+
+func TestTombstoneRoundTripForwarded(t *testing.T) {
+	b, err := EncodeTombstone(Tombstone{EmittedAt: testNow, Deadline: testNow.Add(time.Hour), Forwarded: true})
+	require.NoError(t, err)
+	got, err := DecodeTombstone(b)
+	require.NoError(t, err)
+	assert.True(t, got.Forwarded)
+}
+
+// TestDecodeTombstoneWithoutForwarded decodes a tombstone as stored before
+// the connector could receive exported spans.
+func TestDecodeTombstoneWithoutForwarded(t *testing.T) {
+	const stored = `{"v":1,"kind":"tombstone","emitted_at":"2026-11-30T12:00:00Z","deadline":"2026-11-30T13:00:00Z"}`
+	got, err := DecodeTombstone([]byte(stored))
+	require.NoError(t, err)
+	assert.Equal(t, Tombstone{EmittedAt: testNow, Deadline: testNow.Add(time.Hour)}, got)
+	assert.False(t, got.Forwarded, "counts as emitted by the connector")
+
+	b, err := EncodeTombstone(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, stored, string(b), "the stored form is unchanged")
+}

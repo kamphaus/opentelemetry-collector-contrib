@@ -56,6 +56,20 @@ func TestStartupGracePeriodMergesQueuedEnded(t *testing.T) {
 	assert.Equal(t, pcommon.Timestamp(200), spans[0].EndTimestamp())
 }
 
+func TestStartupGracePeriodForwardsQueuedExportedSpan(t *testing.T) {
+	cfg := testConfig()
+	c, restart := restartAfterDowntime(t, cfg, started(1))
+
+	c.at(t, restart, time.Minute)
+	c.consumeSpans(t, exportedTask(1))
+	c.at(t, restart, cfg.StartupGracePeriod)
+
+	spans := c.spans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "exported task", spans[0].Name())
+	assertSpansEmitted(t, c, map[string]int64{"exported": 1})
+}
+
 func TestStartupGracePeriodMergesQueuedProgress(t *testing.T) {
 	cfg := testConfig()
 	c, restart := restartAfterDowntime(t, cfg, started(1))

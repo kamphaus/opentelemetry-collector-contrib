@@ -28,7 +28,7 @@ func TestLoadConfig(t *testing.T) {
 			id: component.NewID(metadata.Type),
 			expected: &Config{
 				Storage:            component.MustNewID("file_storage"),
-				EndedGracePeriod:   5 * time.Second,
+				EndedGracePeriod:   15 * time.Second,
 				AbandonedTimeout:   30 * time.Minute,
 				StartupGracePeriod: 5 * time.Minute,
 				EmittedRetention:   time.Hour,

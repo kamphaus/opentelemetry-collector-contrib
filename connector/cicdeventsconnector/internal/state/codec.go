@@ -45,6 +45,7 @@ type envelope struct {
 	// Tombstone fields.
 	EmittedAt time.Time `json:"emitted_at,omitzero"`
 	Deadline  time.Time `json:"deadline,omitzero"`
+	Forwarded bool      `json:"forwarded,omitempty"`
 }
 
 func decodeEnvelope(b []byte, kind string) (*envelope, error) {
@@ -141,6 +142,7 @@ func EncodeTombstone(t Tombstone) ([]byte, error) {
 		Kind:      kindTombstone,
 		EmittedAt: t.EmittedAt,
 		Deadline:  t.Deadline,
+		Forwarded: t.Forwarded,
 	})
 }
 
@@ -150,5 +152,5 @@ func DecodeTombstone(b []byte) (Tombstone, error) {
 	if err != nil {
 		return Tombstone{}, err
 	}
-	return Tombstone{EmittedAt: e.EmittedAt, Deadline: e.Deadline}, nil
+	return Tombstone{EmittedAt: e.EmittedAt, Deadline: e.Deadline, Forwarded: e.Forwarded}, nil
 }

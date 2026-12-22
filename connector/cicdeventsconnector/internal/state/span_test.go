@@ -70,7 +70,7 @@ func TestBuildSpanAbandoned(t *testing.T) {
 	s := builtSpan(rs)
 	assert.Equal(t, pcommon.NewTimestampFromTime(abandonedAt), s.EndTimestamp())
 	assert.Equal(t, ptrace.StatusCodeError, s.Status().Code())
-	assert.Equal(t, "abandoned: no ended event within 30m0s", s.Status().Message())
+	assert.Equal(t, "no ended event within 30m0s", s.Status().Message())
 	assert.Equal(t, ptrace.StatusCodeOk, span(r).Status().Code())
 	assert.Equal(t, pcommon.Timestamp(0), span(r).EndTimestamp())
 }
@@ -108,4 +108,104 @@ func TestBuildSpanOriginNone(t *testing.T) {
 	assert.True(t, s.ParentSpanID().IsEmpty())
 	assert.Equal(t, uint32(0x01|0x100), s.Flags())
 	assert.False(t, span(r).ParentSpanID().IsEmpty())
+}
+
+func TestBuildSpanAbandonedErrorType(t *testing.T) {
+	tests := map[string]struct {
+		seq  []in
+		want map[string]any
+	}{
+		"no event carried error.type or a result": {
+			seq: []in{
+				{name: lifecycle.EventPipelineRunStarted, ts: t0, attrs: map[string]any{lifecycle.AttrSpanName: "RUN build"}},
+			},
+			want: map[string]any{"error.type": "abandoned"},
+		},
+		"heartbeats only": {
+			seq:  []in{{name: lifecycle.EventPipelineRunProgress, ts: t1}},
+			want: map[string]any{"error.type": "abandoned"},
+		},
+		"progress carried error.type": {
+			seq: []in{
+				{name: lifecycle.EventPipelineRunStarted, ts: t0},
+				{name: lifecycle.EventPipelineRunProgress, ts: t1, attrs: map[string]any{"error.type": "timeout"}},
+			},
+			want: map[string]any{"error.type": "timeout"},
+		},
+		"progress carried a pipeline run result": {
+			seq: []in{
+				{name: lifecycle.EventPipelineRunProgress, ts: t1, attrs: map[string]any{"cicd.pipeline.result": "failure"}},
+			},
+			want: map[string]any{"cicd.pipeline.result": "failure", "error.type": "abandoned"},
+		},
+		"progress carried a task run result": {
+			seq: []in{
+				{name: lifecycle.EventTaskProgress, ts: t1, attrs: map[string]any{"cicd.pipeline.task.run.result": "success"}},
+			},
+			want: map[string]any{"cicd.pipeline.task.run.result": "success", "error.type": "abandoned"},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r, _ := merge(t, tt.seq, 1)
+			r.AbandonedAt = testNow
+			before := span(r).Attributes().AsRaw()
+			rs, _, _ := r.BuildSpan(time.Minute)
+			assert.Equal(t, tt.want, builtSpan(rs).Attributes().AsRaw())
+			assert.Equal(t, before, span(r).Attributes().AsRaw(), "the record is not modified")
+		})
+	}
+}
+
+func TestBuildSpanEndedAddsNoErrorType(t *testing.T) {
+	r, _ := merge(t, []in{{name: lifecycle.EventTaskEnded, ts: t9, attrs: map[string]any{
+		lifecycle.AttrSpanStartTime: int64(t0), lifecycle.AttrStatusCode: "ERROR",
+	}}}, 1)
+	rs, _, _ := r.BuildSpan(time.Minute)
+	assert.Empty(t, builtSpan(rs).Attributes().AsRaw())
+}
+
+func TestBuildSpanNameFallback(t *testing.T) {
+	named := func(event string, ts pcommon.Timestamp, name string) in {
+		return in{name: event, ts: ts, attrs: map[string]any{lifecycle.AttrSpanName: name}}
+	}
+	tests := map[string]struct {
+		seq     []in
+		want    string
+		hasName bool
+	}{
+		"abandoned pipeline run, heartbeats only": {
+			seq:  []in{{name: lifecycle.EventPipelineRunProgress, ts: t1}, {name: lifecycle.EventPipelineRunProgress, ts: t2}},
+			want: "cicd.server.pipeline.run",
+		},
+		"abandoned task run, heartbeats only": {
+			seq:  []in{{name: lifecycle.EventTaskProgress, ts: t1}},
+			want: "cicd.pipeline.task",
+		},
+		"ended pipeline run without a name": {
+			seq:  []in{{name: lifecycle.EventPipelineRunEnded, ts: t9}},
+			want: "cicd.server.pipeline.run",
+		},
+		"ended task run with an empty name": {
+			seq:  []in{named(lifecycle.EventTaskEnded, t9, "")},
+			want: "cicd.pipeline.task",
+		},
+		"an empty name doesn't replace an earlier one": {
+			seq:  []in{named(lifecycle.EventTaskStarted, t0, "test"), named(lifecycle.EventTaskEnded, t9, "")},
+			want: "test", hasName: true,
+		},
+		"an empty name doesn't block an earlier one received later": {
+			seq:  []in{named(lifecycle.EventTaskEnded, t9, ""), named(lifecycle.EventTaskStarted, t0, "test")},
+			want: "test", hasName: true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r, _ := merge(t, tt.seq, 1)
+			r.AbandonedAt = testNow
+			rs, _, _ := r.BuildSpan(time.Minute)
+			assert.Equal(t, tt.want, builtSpan(rs).Name())
+			assert.Equal(t, tt.hasName, r.HasName())
+		})
+	}
 }
