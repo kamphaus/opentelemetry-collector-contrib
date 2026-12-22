@@ -320,13 +320,13 @@ connector handles them as follows.
   After a takeover, the span therefore gets the Resource of the process that
   ended it.
 - **A second `ended` event with extra keys.** The first `ended` is final, and a
-  later `ended` that differs from it (a different timestamp or a different value
-  for a key both carry) is ignored and counted as `conflicting_ended`. A later
+  later `ended` that differs from it (a different timestamp, a different status,
+  or a different value for a key both carry) is ignored and counted as
+  `conflicting_ended`. An `ended` without a usable `otel.status_code` has the
+  status `UNSET`, so it differs from one with `OK` or `ERROR`. A later
   `ended` that only carries extra keys, for example from a producer that took
   over and re-emits `ended`, doesn't differ: its extra keys are merged with
-  `ended` priority. This includes `otel.status_code`, which deviates from the
-  current text: there, an `ended` without it counts as carrying `UNSET`, so a
-  later one with a status code differs and is ignored.
+  `ended` priority.
 - **Grace period after `ended`.** Configurable with `ended_grace_period`. The
   connector doesn't use a heartbeat interval; `abandoned_timeout` must be set
   longer than the producer's heartbeat interval.

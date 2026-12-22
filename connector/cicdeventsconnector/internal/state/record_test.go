@@ -135,7 +135,7 @@ var (
 		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{lifecycle.AttrSpanParentID: parentP2}},
 	}
 	secondEndedSeq = []in{
-		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "a"}},
+		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "a", lifecycle.AttrStatusCode: "ERROR"}},
 		{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
 			"k": "a", "x": "y", lifecycle.AttrStatusCode: "ERROR", lifecycle.AttrStatusDescription: "boom",
 		}},
@@ -254,7 +254,7 @@ func TestMergeSecondEnded(t *testing.T) {
 	t.Run("extra key", func(t *testing.T) {
 		r, _ := merge(t, []in{
 			{name: lifecycle.EventTaskProgress, ts: 30, attrs: map[string]any{"x": "progress"}},
-			first,
+			{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "a", lifecycle.AttrStatusCode: "ERROR"}},
 		}, 1)
 		res := r.Merge(in{name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
 			"k": "a", "x": "ended", lifecycle.AttrStatusCode: "ERROR", lifecycle.AttrStatusDescription: "boom",
@@ -293,6 +293,9 @@ func TestMergeSecondEnded(t *testing.T) {
 	conflicts := map[string]in{
 		"different timestamp": {name: lifecycle.EventTaskEnded, ts: 21, attrs: map[string]any{"k": "a", "y": "b"}},
 		"different value":     {name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{"k": "b", "y": "b"}},
+		"status code where the first has none": {name: lifecycle.EventTaskEnded, ts: 20, attrs: map[string]any{
+			"k": "a", "y": "b", lifecycle.AttrStatusCode: "ERROR", lifecycle.AttrStatusDescription: "boom",
+		}},
 	}
 	for name, second := range conflicts {
 		t.Run(name, func(t *testing.T) {
@@ -341,11 +344,6 @@ func TestMergeSecondEndedOrderIndependentStatus(t *testing.T) {
 		code        ptrace.StatusCode
 		description string
 	}{
-		"description then error code": {
-			e1:   ended(map[string]any{lifecycle.AttrStatusDescription: "boom"}),
-			e2:   ended(map[string]any{lifecycle.AttrStatusCode: "ERROR"}),
-			code: ptrace.StatusCodeError, description: "boom",
-		},
 		"ok code then ok with description": {
 			e1:   ended(map[string]any{lifecycle.AttrStatusCode: "OK"}),
 			e2:   ended(map[string]any{lifecycle.AttrStatusCode: "OK", lifecycle.AttrStatusDescription: "x"}),
@@ -376,6 +374,51 @@ func TestMergeSecondEndedOrderIndependentStatus(t *testing.T) {
 				ba.Ended.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().AsRaw())
 		})
 	}
+}
+
+// TestMergeSecondEndedStatusConflict checks merge rule 4: when ended events
+// are compared, one without otel.status_code carries the status UNSET.
+func TestMergeSecondEndedStatusConflict(t *testing.T) {
+	ended := func(attrs map[string]any) in {
+		return in{name: lifecycle.EventTaskEnded, ts: 20, attrs: attrs}
+	}
+	none := ended(map[string]any{"k": "v"})
+	description := ended(map[string]any{lifecycle.AttrStatusDescription: "boom"})
+	okCode := ended(map[string]any{lifecycle.AttrStatusCode: "OK"})
+	errorCode := ended(map[string]any{lifecycle.AttrStatusCode: "ERROR"})
+	tests := map[string]struct {
+		first, second in
+		conflict      bool
+		code          ptrace.StatusCode
+	}{
+		"none then error":        {none, errorCode, true, ptrace.StatusCodeUnset},
+		"none then ok":           {none, okCode, true, ptrace.StatusCodeUnset},
+		"description then error": {description, errorCode, true, ptrace.StatusCodeUnset},
+		"error then none":        {errorCode, none, true, ptrace.StatusCodeError},
+		"error then ok":          {errorCode, okCode, true, ptrace.StatusCodeError},
+		"error then error":       {errorCode, errorCode, false, ptrace.StatusCodeError},
+		"none then none":         {none, description, false, ptrace.StatusCodeUnset},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r, res := merge(t, []in{tt.first, tt.second}, 1)
+			assert.Equal(t, tt.conflict, res[1].ConflictingEnded)
+			assert.Equal(t, tt.code, span(r).Status().Code())
+			assert.Empty(t, span(r).Status().Message())
+		})
+	}
+}
+
+// TestMergeSecondEndedInvalidStatusCode checks that an unusable status code,
+// which is ignored for the span status, compares as UNSET too.
+func TestMergeSecondEndedInvalidStatusCode(t *testing.T) {
+	first := in{name: lifecycle.EventTaskEnded, ts: 20}.event(t)
+	r := NewRecord(first)
+	r.Merge(first, testNow)
+	second := in{name: lifecycle.EventTaskEnded, ts: 20}.event(t)
+	second.Raw.Attributes().PutStr(lifecycle.AttrStatusCode, "BAD")
+	assert.False(t, r.Merge(second, testNow).ConflictingEnded)
+	assert.Equal(t, ptrace.StatusCodeUnset, span(r).Status().Code())
 }
 
 func TestMergeResourceFromEnded(t *testing.T) {

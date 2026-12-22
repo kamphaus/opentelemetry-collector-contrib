@@ -136,14 +136,22 @@ func (r *Record) endedRecord() plog.LogRecord {
 
 // conflicts reports whether ended event ev differs from the stored ended
 // record (the first ended event, with the keys of later non-conflicting ones
-// added): a different timestamp, or a different value for a key both carry.
+// added): a different timestamp, a different status, or a different value for
+// a key both carry. The status always counts as carried: it is UNSET without a
+// usable status code.
 func (r *Record) conflicts(ev lifecycle.Event) bool {
 	if ev.Timestamp != r.EndedTS {
 		return true
 	}
 	stored := r.endedRecord().Attributes()
+	if statusCode(ev.Raw.Attributes()) != statusCode(stored) {
+		return true
+	}
 	conflict := false
 	ev.Raw.Attributes().Range(func(k string, v pcommon.Value) bool {
+		if k == lifecycle.AttrStatusCode {
+			return true
+		}
 		if sv, ok := stored.Get(k); ok && !sv.Equal(v) {
 			conflict = true
 		}
@@ -261,18 +269,24 @@ func (r *Record) Merge(ev lifecycle.Event, now time.Time) MergeResult {
 // attributes, so it doesn't depend on the order ended events arrive in. A
 // description applies only to an Error status.
 func setStatus(status ptrace.Status, attrs pcommon.Map) {
-	code := ptrace.StatusCodeUnset
-	if v, ok := attrs.Get(lifecycle.AttrStatusCode); ok {
-		switch v.AsString() {
-		case "OK":
-			code = ptrace.StatusCodeOk
-		case "ERROR":
-			code = ptrace.StatusCodeError
-		}
-	}
+	code := statusCode(attrs)
 	status.SetCode(code)
 	status.SetMessage("")
 	if v, ok := attrs.Get(lifecycle.AttrStatusDescription); ok && code == ptrace.StatusCodeError {
 		status.SetMessage(v.AsString())
 	}
+}
+
+// statusCode returns the span status code that the attributes of an ended
+// event give, UNSET if they have no usable one.
+func statusCode(attrs pcommon.Map) ptrace.StatusCode {
+	if v, ok := attrs.Get(lifecycle.AttrStatusCode); ok {
+		switch v.AsString() {
+		case "OK":
+			return ptrace.StatusCodeOk
+		case "ERROR":
+			return ptrace.StatusCodeError
+		}
+	}
+	return ptrace.StatusCodeUnset
 }
