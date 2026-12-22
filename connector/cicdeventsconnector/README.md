@@ -140,7 +140,7 @@ the outages and export delays you expect, for events and spans.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `storage` | required | Storage extension ID. Start fails if it's missing or isn't a storage extension. |
-| `ended_grace_period` | `5s` | Wait after the first `ended` before emitting, so retried events still merge and the exported span can still replace the rebuilt one. `0` emits on the next tick. |
+| `ended_grace_period` | `15s` | Wait after the first `ended` before emitting, so retried events still merge and the exported span can still replace the rebuilt one. `0` emits on the next tick. |
 | `abandoned_timeout` | `30m` | Time since the last lifecycle event of any type (collector clock) before the span is emitted as abandoned. Must be > `ended_grace_period`. |
 | `emitted_retention` | `1h` | How long to keep a tombstone for an emitted span, so that late events are dropped instead of starting a new span. |
 
@@ -157,7 +157,7 @@ extensions:
 connectors:
   cicdevents:
     storage: file_storage/cicd
-    ended_grace_period: 5s
+    ended_grace_period: 15s
     abandoned_timeout: 30m
 service:
   extensions: [file_storage/cicd]
@@ -174,7 +174,7 @@ extensions:
 connectors:
   cicdevents:
     storage: file_storage/cicd
-    ended_grace_period: 30s
+    ended_grace_period: 15s
     abandoned_timeout: 2h
 service:
   extensions: [file_storage/cicd]
@@ -188,11 +188,12 @@ service:
 to the same backend. Both inputs must use the same connector ID: connectors with
 different IDs don't share their state.
 
-If the producer emits `ended` too, set `ended_grace_period` above the delay with
-which the exported spans arrive. SDKs batch spans for up to 5s by default, and
-logs for only 1s, so with the default grace period a slow or retried span export
-arrives after the span was rebuilt, and is dropped with its links and span
-events.
+If the producer emits `ended` too, `ended_grace_period` must be longer than the
+delay with which the exported spans arrive. The default of 15s covers the 5s for
+which SDKs batch spans by default. An export that is slower, for example because
+the SDK is configured with a longer delay or retries, can arrive after the span
+was rebuilt. The exported span is then dropped with its links and span events, so
+increase `ended_grace_period` if you expect such delays.
 
 ## Deployment
 

@@ -26,7 +26,9 @@ func NewFactory() connector.Factory {
 
 func createDefaultConfig() component.Config {
 	return &Config{
-		EndedGracePeriod: 5 * time.Second,
+		// Longer than the 5s for which SDKs batch spans by default, so that an
+		// exported span normally arrives before its span is rebuilt.
+		EndedGracePeriod: 15 * time.Second,
 		AbandonedTimeout: 30 * time.Minute,
 		EmittedRetention: time.Hour,
 	}
