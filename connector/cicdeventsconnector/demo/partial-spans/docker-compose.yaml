@@ -22,7 +22,14 @@ services:
       retries: 30
 
   dashboards:
-    image: opensearchproject/opensearch-dashboards:3.10.0
+    # The patched Discover Traces needs explore-bundle/, see README.md. Set
+    # DASHBOARDS=stock for Dashboards as released, which doesn't need it.
+    image: partial-spans-demo-dashboards:${DASHBOARDS:-patched}
+    # Build on each "up", so that a new bundle is picked up.
+    pull_policy: build
+    build:
+      dockerfile: dashboards.Dockerfile
+      target: ${DASHBOARDS:-patched}
     environment:
       DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
     configs:

@@ -1,0 +1,296 @@
+# Partial spans demo
+
+This demo shows a CI/CD run in a trace view **while it is still running**.
+
+Normally, a span is exported when it ends. The span of a pipeline run that takes an
+hour is missing for that hour, and if its process is killed, it never arrives.
+"Partial spans" are one way to change that: the same span, with the same span ID,
+is written more than once, and each write replaces the one before. The SemConv
+SIG named them as an alternative to lifecycle events in
+[semantic-conventions#2133](https://github.com/open-telemetry/semantic-conventions/issues/2133#issuecomment-6931200336).
+
+This demo combines the two:
+
+- The CI/CD system only sends the lifecycle events proposed in
+  [semantic-conventions#4382](https://github.com/open-telemetry/semantic-conventions/pull/4382):
+  `started`, `progress` (also used as heartbeat) and `ended`.
+- The [`cicdevents` connector](../../README.md) in the Collector turns the events
+  into spans. While a span is open, it sends snapshots of it, without an end time.
+- The backend, OpenSearch, stores one document per span. Each snapshot replaces
+  the last one, and the finished span replaces them all.
+- OpenSearch Dashboards, the web interface, has a page for traces called Discover
+  Traces. The demo contains a patch that teaches this page what an unfinished
+  span is.
+
+```
+send_events.py ──events──> Collector ──spans──> Data Prepper ──> OpenSearch ──> Dashboards
+                           (cicdevents)         (ingestion)      (storage)      (patched)
+```
+
+> **Partial spans are experimental, and no semantic convention defines them.**
+> OTLP calls a span's end time "semantically required", so a snapshot is outside
+> of what OTLP describes. The connector's option `emit_in_progress_spans` and the
+> attribute `cicd.span.last_seen` are placeholders that may change or be removed.
+
+## What it shows
+
+The story is one run, `deploy-prod`, with three tasks. It takes 130 seconds.
+
+| Time | What happens |
+|---|---|
+| 0 s | `deploy-prod` and `build` start. From here on, every running span sends a heartbeat every 10 s, except `scan`. |
+| 10 s | `scan` starts, and is never heard of again. |
+| 20 s | `test` starts. |
+| 40 s | `build` ends. |
+| 60 s | `test` reports a changed attribute. |
+| 70 s | `scan` was silent for 60 s: the connector declares it abandoned. |
+| 110 s | `test` ends. |
+| 130 s | `deploy-prod` ends. |
+
+The pictures are from one run, and show the same trace after a reload of the page.
+
+**After 39 s, everything is in progress.** A bar is solid up to the time the
+connector last heard from the span, and striped from there to now. `scan` only
+ever sent its `started` event, so its bar is striped from the start.
+
+![Timeline with four bars that all read "In progress"](screenshots/after-1-in-progress.png)
+
+**After 65 s, `scan` stands out.** `build` is finished, and looks like any
+finished span. The others were heard from seconds ago, but `scan` was not.
+Nothing has decided yet that something is wrong with it.
+
+![Timeline in which "scan" was last seen much longer ago than the others](screenshots/after-2-silent.png)
+
+**After 99 s, `scan` is abandoned.** The connector gave up on it and sent a final
+span with an error status and `error.type` = `abandoned`. The run goes on.
+
+![Timeline with "scan" in red, labelled "Abandoned"](screenshots/after-3-abandoned.png)
+
+**At the end, it is an ordinary trace.** Nothing of the snapshots is left: there
+is one document for each of the four spans, with its final content.
+
+![Timeline of the finished trace](screenshots/after-4-finished.png)
+
+### Before and after the patch
+
+This is the same trace in Dashboards as released, also after 65 s. The data is
+the same, but the page doesn't expect a span without an end: the unfinished spans
+are slivers of "0.00ms", the whole run seems to take as long as `build`, and the
+status of `scan` is "OK".
+
+![The same trace without the patch](screenshots/before-trace.png)
+
+The list of spans, without the patch and with it. See the "Duration" column:
+
+![Span list without the patch: unfinished spans take "0 ns"](screenshots/before-list.png)
+
+![Span list with the patch: unfinished spans are "In progress"](screenshots/after-list.png)
+
+## Run it
+
+You need:
+
+- Docker with Compose 2.23.1 or later, and about 4 GB of free memory
+- Python 3
+- the tools to build this repository's Collector (Go and make)
+- Node.js 22 and Yarn 1, and about 4 GB of disk, to build the patched page
+
+The demo uses the ports 4318, 5601, 9200 and 21890. It has no access control, so
+all of them are only open on 127.0.0.1.
+
+Run these commands in a Bash shell, starting in the directory of this README.
+
+### 1. Build the Collector
+
+The image contains the connector from this branch.
+
+```shell
+DEMO=$PWD
+make -C "$(git rev-parse --show-toplevel)" docker-otelcontribcol
+```
+
+### 2. Build the patched page
+
+This gets OpenSearch Dashboards 3.10.0, applies the patch, and builds the browser
+code of the one plugin that the patch changes. The result goes to
+`explore-bundle/` in this directory. On a machine with 16 cores, installing the
+dependencies took 4 minutes, and the build took 5.
+
+```shell
+git clone --depth 1 --branch 3.10.0 https://github.com/opensearch-project/OpenSearch-Dashboards.git ~/src/OpenSearch-Dashboards
+cd ~/src/OpenSearch-Dashboards
+git apply "$DEMO/discover-traces.patch"
+yarn osd bootstrap
+node "$DEMO/build-explore-bundle.js" .
+cd "$DEMO"
+```
+
+You can skip this step and see the demo in Dashboards as released. Then put
+`DASHBOARDS=stock` before each `docker compose up`, as
+[shown below](#compare-with-dashboards-as-released).
+
+### 3. Start everything
+
+```shell
+docker compose up -d
+```
+
+This also puts the page built in step 2 into a copy of the official Dashboards
+image. If it isn't there yet, the command fails with
+`"/explore-bundle": not found`.
+
+### 4. Play the story
+
+In one terminal:
+
+```shell
+python3 check_stack.py --story
+```
+
+It waits until everything has started and plays the story. After 30, 55, 90 and
+140 seconds it checks the documents in OpenSearch, and stops at the first one
+that isn't as expected. At the end it prints `all checks passed`.
+
+In a second terminal, in the same directory, right after that:
+
+```shell
+python3 setup_dashboards.py
+```
+
+It waits for the first spans, tells Dashboards where the spans are, and prints the
+address of the traces list. Open it, and click a span ID to open the trace. **The
+pages don't update by themselves: reload them to see the current state.**
+
+The list only covers the last 15 minutes. If it is empty later, choose a longer
+time range at the top right.
+
+To play the story again, as a new trace and without the checks:
+
+```shell
+python3 send_events.py
+```
+
+### Compare with Dashboards as released
+
+```shell
+DASHBOARDS=stock docker compose up -d dashboards
+```
+
+The addresses stay the same. Both variants serve their code under the same
+address too, and browsers keep it for a year. Use a new private window after each
+switch, or clear the browser's cache. To go back to the patched one:
+
+```shell
+docker compose up -d dashboards
+```
+
+### Check the storage without the connector
+
+`check_stack.py` without `--story` sends handmade snapshots and final spans, to
+check only Data Prepper and OpenSearch. With `--snapshots-only` it leaves an
+unfinished trace behind. Both need a Collector that passes spans on unchanged:
+
+```shell
+COLLECTOR_CONFIG=collector-passthrough.yaml docker compose up -d collector
+python3 check_stack.py
+docker compose up -d collector
+```
+
+The last command goes back to the connector. Every `docker compose up` without
+the variable does so too.
+
+### Stop
+
+`docker compose down` stops the demo and keeps its data. `docker compose down -v`
+also deletes the traces, the Dashboards workspace and the Collector's state. After
+that, run `setup_dashboards.py` again.
+
+The Collector remembers open spans across a restart. If you interrupt the story,
+it still declares the open spans abandoned a minute later.
+
+### If something goes wrong
+
+- **The page looks like the "before" pictures:** the browser still has the old
+  code. Use a private window.
+- **Python or Go can't find the current directory, or a file next to the script:**
+  on a Windows drive under WSL (`/mnt/c`), this happened a few times right after
+  `docker compose up`. `cd` into the directory again.
+
+## What a backend had to change
+
+**Storage: configuration only.** OpenSearch replaces a document that has the same
+ID, and Data Prepper builds this ID from the trace ID and the span ID. The
+settings in [`data-prepper/pipelines.yaml`](data-prepper/pipelines.yaml) and
+[`collector.yaml`](collector.yaml) do three things:
+
+- They keep the spans in order, with one queue consumer in the Collector and one
+  worker per Data Prepper pipeline. Otherwise a snapshot could replace the final
+  span.
+- They remove the duration of unfinished spans. Data Prepper stores an unset end
+  time as 1970, which makes the duration negative. Without it, the average latency
+  only counts spans that ended.
+- They make Data Prepper remember the root span of a trace for an hour
+  (`trace_group_cache_ttl`), see [Limits](#limits).
+
+**User interface: a patch.** [`discover-traces.patch`](discover-traces.patch)
+changes about 500 lines of the `explore` plugin and adds about 1000 lines of
+tests. It is made for this demo and wasn't proposed to OpenSearch. One function
+decides about the state of a span, and all views use it:
+
+| State | Rule |
+|---|---|
+| In progress | The end time is 1970-01-01 or earlier |
+| Abandoned | There is an end time, and `error.type` is `abandoned` |
+| Finished | Everything else |
+
+It changes the bars of the timeline and their tooltips, the span details, the span
+list, the trace map, the duration in the traces list, and the filter for a minimum
+duration, which leaves unfinished spans out. "Last seen" comes from the
+attribute `cicd.span.last_seen`. Without this attribute, the bar is fully striped
+and only reads "In progress".
+
+The patch also contains two small changes beyond partial spans:
+
+- The Timeline tab on the page of a single document crashed in 3.10.0.
+- The time scale above the bars of an unfinished trace shows fewer numbers if
+  there is little space, so that they don't overlap.
+
+## Limits
+
+Some of these were seen in the demo. Those marked with (\*) were only read in the
+source code or documentation.
+
+Limits of the setup:
+
+- **A run must be the root of its trace.** Data Prepper wants to know the root span
+  of every trace. It holds back the other spans of a trace whose root it doesn't
+  know, for about 3 minutes, and may then write them out of order (\*).
+- **A run must be shorter than `trace_group_cache_ttl`**, here one hour, for the
+  same reason. With the default of 15 seconds, a snapshot that was sent after
+  20 seconds was not stored within 10 seconds.
+- **A run must not span an index rollover** (\*). OpenSearch starts a new index
+  after 24 hours or 50 GB. A final span in the new index doesn't replace its
+  snapshot in the old one.
+- **No data streams** (\*). They don't allow a document to be replaced.
+- **One queue consumer** limits how much the Collector can send. The demo isn't
+  made for high volume, or for several Collectors.
+- **Classic service map only** (\*). The newer APM service map in Data Prepper counts
+  every snapshot as a request. In this demo, the classic map has nothing to
+  connect, because the story has a single service.
+- **Clocks:** "last seen" is the Collector's time, the start is the CI/CD system's,
+  and "now" is the browser's. Here they all run on one machine.
+
+Limits of the patched page:
+
+- An open page doesn't update. Reload it.
+- The "Raw span" tab shows the end time as stored, in 1970. So should the traces
+  list, if you add the column `endTime` (\*).
+- Sorting the span list by duration or end time, ascending, puts unfinished spans
+  first.
+- The trace map adds up the durations of ended spans only.
+- The average latency chart draws 0 where no span has ended yet.
+- If you zoom into the timeline, a finished bar that starts before the visible part
+  seems to end too late. Dashboards does this without the patch too.
+
+Other backends handle repeated spans differently, see
+[Backends and pipelines](../../README.md#backends-and-pipelines).

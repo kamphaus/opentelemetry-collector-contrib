@@ -1,0 +1,2470 @@
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts
+index 024d22ad..28cb29a8 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts
+@@ -57,6 +57,26 @@ describe('spansToServiceFlow', () => {
+     expect(metric(clean, 'Errors').formattedValue).toBe('0');
+   });
+ 
++  it('shows no duration for a service or dependency whose spans are all in progress', () => {
++    const running = {
++      startTime: '2026-12-23 10:00:20',
++      endTime: '1970-01-01 00:00:00',
++      durationInNanos: 0,
++    };
++    const query = { kind: 'CLIENT', attributes: { db: { system: { name: 'postgresql' } } } };
++    const { nodes } = spansToServiceFlow([
++      hit({ spanId: 'a', serviceName: 'ci', ...running }),
++      hit({ spanId: 'b', serviceName: 'ci' }),
++      hit({ spanId: 'c', serviceName: 'scan', ...running, ...query }),
++    ]).map.root;
++
++    expect(nodes.map((n) => [n.data.title, metric(n, 'Duration').formattedValue])).toEqual([
++      ['ci', '1ms'],
++      ['scan', 'In progress'],
++      ['postgresql', 'In progress'],
++    ]);
++  });
++
+   it('builds deduped volumeEdge edges with volume + error flag, skipping self-calls', () => {
+     const hits: ServiceFlowHit[] = [
+       hit({ spanId: 'a', serviceName: 'frontend' }),
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.ts
+index 4e67bd09..4ac8dcec 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.ts
+@@ -8,6 +8,7 @@ import { getDependencyIconKey } from '@osd/apm-topology';
+ import { resolveServiceNameFromSpan } from '../traces/ppl_resolve_helpers';
+ import { extractSpanDuration } from '../utils/span_data_utils';
+ import { nanoToMilliSec } from '../utils/helper_functions';
++import { getSpanLifecycle, inProgressLabel } from '../utils/span_lifecycle';
+ import { normalizeSpanKind, dependencyTypeLabel, DependencyInfo } from './dependency_classifier';
+ import { buildTraceDependencies, TraceDependencies } from './trace_dependencies';
+ 
+@@ -126,13 +127,18 @@ export const spansToServiceFlow = (
+   const spanCounts = new Map<string, number>();
+   const errorCounts = new Map<string, number>();
+   const durationNanos = new Map<string, number>();
++  // Services with a duration: in-progress spans don't have one yet.
++  const servicesWithDuration = new Set<string>();
+ 
+   hits.forEach((hit) => {
+     const service = serviceOf(hit);
+     id2svc.set(hit.spanId, service);
+     spanCounts.set(service, (spanCounts.get(service) || 0) + 1);
+     if (hit.status?.code === 2) errorCounts.set(service, (errorCounts.get(service) || 0) + 1);
+-    durationNanos.set(service, (durationNanos.get(service) || 0) + extractSpanDuration(hit));
++    if (getSpanLifecycle(hit) !== 'in_progress') {
++      servicesWithDuration.add(service);
++      durationNanos.set(service, (durationNanos.get(service) || 0) + extractSpanDuration(hit));
++    }
+   });
+ 
+   // Cross-service edges with call counts + error flag.
+@@ -192,7 +198,9 @@ export const spansToServiceFlow = (
+             value: totalMs,
+             max: maxDurationMs,
+             color: DURATION_COLOR,
+-            formattedValue: formatDuration(totalMs),
++            formattedValue: servicesWithDuration.has(service)
++              ? formatDuration(totalMs)
++              : inProgressLabel,
+           },
+         ],
+       },
+@@ -235,6 +243,7 @@ export const spansToServiceFlow = (
+     count: number;
+     errors: number;
+     durationNanos: number;
++    hasDuration: boolean;
+   }
+   const depAgg = new Map<string, DepAgg>();
+   // Keyed by edge id; endpoints are kept alongside rather than re-split from the
+@@ -257,11 +266,15 @@ export const spansToServiceFlow = (
+       count: 0,
+       errors: 0,
+       durationNanos: 0,
++      hasDuration: false,
+     };
+     agg.count += 1;
+     agg.filters.add(dep.filter ? `attributes.${dep.filter.key}\u0000${dep.filter.value}` : '');
+     if (hit.status?.code === 2) agg.errors += 1;
+-    agg.durationNanos += extractSpanDuration(hit);
++    if (getSpanLifecycle(hit) !== 'in_progress') {
++      agg.hasDuration = true;
++      agg.durationNanos += extractSpanDuration(hit);
++    }
+     depAgg.set(nodeId, agg);
+ 
+     // CONSUMER: broker -> service; PRODUCER / CLIENT (db, external): service -> dependency.
+@@ -343,7 +356,7 @@ export const spansToServiceFlow = (
+             value: totalMs,
+             max: maxDepDurationMs,
+             color: DURATION_COLOR,
+-            formattedValue: formatDuration(totalMs),
++            formattedValue: agg.hasDuration ? formatDuration(totalMs) : inProgressLabel,
+           },
+         ],
+       },
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx
+index 0bab37a7..fec7f09d 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx
+@@ -13,6 +13,7 @@ jest.mock('./timeline_waterfall_bar', () => ({
+ }));
+ 
+ jest.mock('../../utils/helper_functions', () => ({
++  ...jest.requireActual('../../utils/helper_functions'),
+   nanoToMilliSec: jest.fn((nanos: number) => nanos / 1000000),
+   round: jest.fn((num: number, decimals: number) => Math.round(num * 100) / 100),
+   formatSpanDuration: jest.fn((nanos: number) => `${nanos} ns`),
+@@ -23,6 +24,7 @@ jest.mock('../../utils/span_data_utils', () => ({
+ }));
+ 
+ jest.mock('../ppl_resolve_helpers', () => ({
++  ...jest.requireActual('../ppl_resolve_helpers'),
+   resolveServiceNameFromSpan: jest.fn((span) => span.serviceName),
+ }));
+ 
+@@ -120,6 +122,35 @@ describe('renderSpanCellValue', () => {
+   });
+ });
+ 
++describe('renderSpanCellValue with an unfinished or abandoned span', () => {
++  const inProgressSpan: ParsedHit = {
++    spanId: 'span-1',
++    children: [],
++    startTime: '2026-12-23 10:00:20',
++    endTime: '1970-01-01 00:00:00',
++    durationInNanos: 0,
++  };
++  const abandonedSpan: ParsedHit = {
++    ...inProgressSpan,
++    endTime: '2026-12-23 10:01:20',
++    durationInNanos: 60_000_000_000,
++    attributes: { error: { type: 'abandoned' } },
++  };
++  const renderValue = (item: ParsedHit, columnId: string) =>
++    render(<>{renderSpanCellValue({ item, columnId })}</>).container.textContent;
++
++  it('shows the state of an in-progress span as its duration, and no end time', () => {
++    expect(renderValue(inProgressSpan, 'durationInNanos')).toBe('In progress');
++    expect(renderValue(inProgressSpan, 'endTime')).toBe('-');
++    expect(renderValue(inProgressSpan, 'startTime')).toBe('12/23/2026 10:00:20.000');
++  });
++
++  it('shows that a span was abandoned after its duration', () => {
++    expect(renderValue(abandonedSpan, 'durationInNanos')).toBe('60000000000 ns Abandoned');
++    expect(renderValue(abandonedSpan, 'endTime')).toBe('12/23/2026 10:01:20.000');
++  });
++});
++
+ describe('SpanCell', () => {
+   const mockOpenFlyout = jest.fn();
+   const mockSetCellProps = jest.fn();
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.tsx
+index c69f1d59..4e760c6d 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.tsx
+@@ -3,13 +3,14 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import { EuiText } from '@elastic/eui';
++import { EuiText, EuiTextColor } from '@elastic/eui';
+ import { i18n } from '@osd/i18n';
+ import moment from 'moment';
+ import { useEffect } from 'react';
+ import './span_detail_table.scss';
+ import { formatSpanDuration } from '../../utils/helper_functions';
+ import { extractSpanDuration } from '../../utils/span_data_utils';
++import { abandonedLabel, getSpanLifecycle, inProgressLabel } from '../../utils/span_lifecycle';
+ import { TRACE_ANALYTICS_DATE_FORMAT } from '../../utils/shared_const';
+ import { resolveServiceNameFromSpan } from '../ppl_resolve_helpers';
+ import { TimelineWaterfallBar } from './timeline_waterfall_bar';
+@@ -76,6 +77,20 @@ export const SpanCell = ({
+   );
+ };
+ 
++const renderDuration = (span: Span) => {
++  const lifecycle = getSpanLifecycle(span);
++  if (lifecycle === 'in_progress') return inProgressLabel;
++
++  const duration = formatSpanDuration(extractSpanDuration(span));
++  return lifecycle === 'abandoned' ? (
++    <span>
++      {duration} <EuiTextColor color="danger">{abandonedLabel}</EuiTextColor>
++    </span>
++  ) : (
++    duration
++  );
++};
++
+ export const renderSpanCellValue = (
+   { columnId, item }: { item: Span; columnId: string },
+   traceTimeRange?: TraceTimeRange,
+@@ -102,10 +117,11 @@ export const renderSpanCellValue = (
+     case 'spanId':
+       return <span>{value}</span>;
+     case 'durationInNanos':
+-      return formatSpanDuration(extractSpanDuration(item));
++      return renderDuration(item);
+     case 'startTime':
+       return moment(value).format(TRACE_ANALYTICS_DATE_FORMAT);
+     case 'endTime':
++      if (getSpanLifecycle(item) === 'in_progress') return '-';
+       return moment(value).format(TRACE_ANALYTICS_DATE_FORMAT);
+     case 'serviceName':
+       return resolveServiceNameFromSpan(item) || value || '-';
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx
+index ecc46d45..319737b9 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx
+@@ -87,6 +87,22 @@ describe('SpanListTable', () => {
+     expect(getByTestId('row-count')).toHaveTextContent('2');
+   });
+ 
++  it('makes room for the state of abandoned spans, also on another page', () => {
++    const getDurationWidth = () =>
++      mockRenderCustomDataGrid.mock.lastCall![0].columns.find(({ id }) => id === 'durationInNanos')!
++        .initialWidth;
++
++    const { unmount } = render(<SpanListTable {...defaultProps} />);
++    expect(getDurationWidth()).toBe(100);
++    unmount();
++
++    const abandoned = { ...mockSpans[1], attributes: { error: { type: 'abandoned' } } };
++    mockParseHits.mockReturnValue([...Array(10).fill(mockSpans[0]), abandoned]);
++    mockApplySpanFilters.mockImplementation((spans) => spans);
++    render(<SpanListTable {...defaultProps} />);
++    expect(getDurationWidth()).toBe(160);
++  });
++
+   it('calls setTotal when provided', () => {
+     render(<SpanListTable {...defaultProps} setTotal={mockSetTotal} />);
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.tsx
+index fce3a30f..bd9657b0 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.tsx
+@@ -11,6 +11,7 @@ import { Span, SpanTableProps } from './types';
+ import { SpanCell } from './span_cell';
+ import { parseHits, applySpanFilters } from './utils';
+ import { getSpanListTableColumns } from './span_table_columns';
++import { getSpanLifecycle } from '../../utils/span_lifecycle';
+ 
+ export const SpanListTable: React.FC<SpanTableProps> = (props) => {
+   const [tableParams, setTableParams] = useState({
+@@ -23,6 +24,7 @@ export const SpanListTable: React.FC<SpanTableProps> = (props) => {
+   });
+   const [items, setItems] = useState<Span[]>([]);
+   const [total, setTotal] = useState(0);
++  const [hasAbandonedSpans, setHasAbandonedSpans] = useState(false);
+   const [isSpansTableDataLoading, setIsSpansTableDataLoading] = useState(false);
+ 
+   useEffect(() => {
+@@ -35,6 +37,7 @@ export const SpanListTable: React.FC<SpanTableProps> = (props) => {
+     }
+     try {
+       let spans = parseHits(props.payloadData);
++      setHasAbandonedSpans(spans.some((span) => getSpanLifecycle(span) === 'abandoned'));
+       spans = applySpanFilters(spans, props.filters);
+ 
+       if (tableParams.sortingColumns.length > 0) {
+@@ -80,7 +83,7 @@ export const SpanListTable: React.FC<SpanTableProps> = (props) => {
+     setTableParams((prev) => ({ ...prev, size, page: 0 }));
+   };
+ 
+-  const columns = useMemo(() => getSpanListTableColumns(), []);
++  const columns = useMemo(() => getSpanListTableColumns(hasAbandonedSpans), [hasAbandonedSpans]);
+   const renderCellValue = useCallback(
+     // @ts-expect-error TS7031 TODO(ts-error): fixme
+     ({ rowIndex, columnId, disableInteractions, setCellProps }) => (
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.test.ts
+index df251c89..8fe3cfd8 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.test.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.test.ts
+@@ -3,13 +3,24 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import { getSpanHierarchyTableColumns } from './span_table_columns';
++import { getSpanHierarchyTableColumns, getSpanListTableColumns } from './span_table_columns';
+ import { TraceTimeRange } from '../../utils/span_timerange_utils';
+ 
+ jest.mock('./timeline_waterfall_bar', () => ({
+   TimelineHeader: jest.fn(() => 'TimelineHeader'),
+ }));
+ 
++describe('getSpanListTableColumns', () => {
++  const getDurationWidth = (hasAbandonedSpans?: boolean) =>
++    getSpanListTableColumns(hasAbandonedSpans).find(({ id }) => id === 'durationInNanos')!
++      .initialWidth;
++
++  it('should widen the duration column only for abandoned spans', () => {
++    expect(getDurationWidth()).toBe(100);
++    expect(getDurationWidth(true)).toBe(160);
++  });
++});
++
+ describe('getSpanHierarchyTableColumns', () => {
+   const mockTraceTimeRange: TraceTimeRange = {
+     durationMs: 1000,
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.ts
+index 9cbbcc3e..f9e3a057 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_table_columns.ts
+@@ -21,7 +21,7 @@ export interface TimelineColumnOptions {
+   };
+ }
+ 
+-export const getSpanListTableColumns = (): EuiDataGridColumn[] => {
++export const getSpanListTableColumns = (hasAbandonedSpans = false): EuiDataGridColumn[] => {
+   return [
+     {
+       id: 'serviceName',
+@@ -71,7 +71,8 @@ export const getSpanListTableColumns = (): EuiDataGridColumn[] => {
+       display: i18n.translate('explore.spanDetailTable.column.duration', {
+         defaultMessage: 'Duration',
+       }),
+-      initialWidth: 100,
++      // The duration of an abandoned span is followed by its state.
++      initialWidth: hasAbandonedSpans ? 160 : 100,
+     },
+     {
+       id: 'startTime',
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx
+index 354eb7c5..aca3ac21 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx
+@@ -25,4 +25,14 @@ describe('TimelineHeader', () => {
+     expect(getByText('Timeline')).toBeInTheDocument();
+     expect(getByTestId('timeline-ruler')).toBeInTheDocument();
+   });
++
++  it('should leave room for the labels of in-progress spans only if the trace has any', () => {
++    const { container, rerender } = render(<TimelineHeader {...mockProps} />);
++    expect(container.firstChild).not.toHaveClass('exploreTimelineLabelGutter');
++
++    rerender(
++      <TimelineHeader traceTimeRange={{ ...mockProps.traceTimeRange, isOpenEnded: true }} />
++    );
++    expect(container.firstChild).toHaveClass('exploreTimelineLabelGutter');
++  });
+ });
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.tsx
+index bfdf6ba5..72c688c4 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.tsx
+@@ -6,10 +6,12 @@
+ import React from 'react';
+ import { EuiFlexGroup, EuiFlexItem, EuiText } from '@elastic/eui';
+ import { i18n } from '@osd/i18n';
++import classNames from 'classnames';
+ import { TimelineRuler, TimelineRulerProps } from './timeline_ruler';
+ import { TimelineBrushSlider } from './timeline_brush_slider';
+ import { Span } from '../types';
+ import { TraceTimeRange } from '../../../utils/span_timerange_utils';
++import './timeline_waterfall_bar.scss';
+ 
+ export interface TimelineHeaderProps extends TimelineRulerProps {
+   /** When provided, renders a brush/overview slider beneath the ruler for zoom. */
+@@ -22,7 +24,13 @@ export interface TimelineHeaderProps extends TimelineRulerProps {
+ 
+ export const TimelineHeader: React.FC<TimelineHeaderProps> = ({ brush, ...rulerProps }) => {
+   return (
+-    <EuiFlexGroup direction="column" gutterSize="xs">
++    <EuiFlexGroup
++      direction="column"
++      gutterSize="xs"
++      className={classNames({
++        exploreTimelineLabelGutter: rulerProps.traceTimeRange.isOpenEnded,
++      })}
++    >
+       <EuiFlexItem grow={false}>
+         <EuiText size="xs">
+           <b>
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.test.tsx
+index 3891b4d3..4f7af674 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.test.tsx
+@@ -68,6 +68,45 @@ describe('TimelineRuler', () => {
+     expect(mockUseTimelineTicks).toHaveBeenCalledWith(1000, 0, 8, 5);
+   });
+ 
++  describe('with an in-progress span', () => {
++    const openEndedRange = { ...mockTraceTimeRange, isOpenEnded: true };
++    const renderAtWidth = (width: number, traceTimeRange = openEndedRange) => {
++      const getRect = jest
++        .spyOn(Element.prototype, 'getBoundingClientRect')
++        .mockReturnValue({ width, height: 20 } as DOMRect);
++      const result = render(<TimelineRuler traceTimeRange={traceTimeRange} />);
++      getRect.mockRestore();
++      return result;
++    };
++
++    it.each([
++      [1000, 8],
++      [420, 6],
++      [290, 4],
++      [100, 2],
++    ])('should ask for as many ticks as %i px have room for', (width, tickCount) => {
++      mockUseTimelineTicks.mockReturnValue([]);
++      renderAtWidth(width);
++      expect(mockUseTimelineTicks).toHaveBeenLastCalledWith(1000, 0, tickCount, 2);
++    });
++
++    it('should keep the number of ticks of a finished trace at any width', () => {
++      mockUseTimelineTicks.mockReturnValue([]);
++      renderAtWidth(290, { ...openEndedRange, isOpenEnded: false });
++      expect(mockUseTimelineTicks).toHaveBeenLastCalledWith(1000, 0, 8, 2);
++    });
++
++    it('should center the last label, which has room on its right', () => {
++      mockUseTimelineTicks.mockReturnValue([
++        { value: 0, offsetPercent: 0 },
++        { value: 1000, offsetPercent: 100 },
++      ]);
++      const { getByTestId } = renderAtWidth(290);
++      expect(getByTestId('tick-label-0')).toHaveClass('exploreTimelineRuler__label--first');
++      expect(getByTestId('tick-label-1000')).toHaveClass('exploreTimelineRuler__label--center');
++    });
++  });
++
+   it('should render empty when no ticks are provided', () => {
+     mockUseTimelineTicks.mockReturnValue([]);
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.tsx
+index dca4cf7e..3fa878b7 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_ruler.tsx
+@@ -3,7 +3,8 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import React from 'react';
++import React, { useState } from 'react';
++import { useResizeObserver } from '@elastic/eui';
+ import { TraceTimeRange } from '../../../utils/span_timerange_utils';
+ import './timeline_ruler.scss';
+ import { useTimelineTicks } from './timeline_ruler_hooks';
+@@ -15,6 +16,10 @@ export interface TimelineRulerProps {
+   visibleRange?: TraceTimeRange;
+ }
+ 
++const MAX_TICK_COUNT = 8;
++/** Room for a label such as "1000000ms". */
++const MIN_TICK_DISTANCE_PX = 80;
++
+ export const TimelineRuler: React.FC<TimelineRulerProps> = ({
+   traceTimeRange,
+   paddingPercent = 2,
+@@ -24,16 +29,28 @@ export const TimelineRuler: React.FC<TimelineRulerProps> = ({
+   const relEnd = visibleRange
+     ? visibleRange.endTimeMs - traceTimeRange.startTimeMs
+     : traceTimeRange.durationMs;
+-  const ticks = useTimelineTicks(relEnd, relStart, 8, paddingPercent);
++
++  // Next to the labels of in-progress spans, the ruler can be too narrow for all ticks.
++  const { isOpenEnded } = traceTimeRange;
++  const [ruler, setRuler] = useState<HTMLDivElement | null>(null);
++  const { width } = useResizeObserver(isOpenEnded ? ruler : null, 'width');
++  const tickCount = width
++    ? Math.min(MAX_TICK_COUNT, Math.max(2, Math.floor(width / MIN_TICK_DISTANCE_PX) + 1))
++    : MAX_TICK_COUNT;
++  const ticks = useTimelineTicks(relEnd, relStart, tickCount, paddingPercent);
+ 
+   return (
+-    <div className="exploreTimelineRuler" style={{ height: '20px', position: 'relative' }}>
++    <div
++      ref={setRuler}
++      className="exploreTimelineRuler"
++      style={{ height: '20px', position: 'relative' }}
++    >
+       <div className="exploreTimelineRuler__baseline" />
+       {ticks.map((tick, index) => {
+         const labelClassName =
+           index === 0
+             ? 'exploreTimelineRuler__label--first'
+-            : index === ticks.length - 1
++            : index === ticks.length - 1 && !isOpenEnded
+               ? 'exploreTimelineRuler__label--last'
+               : 'exploreTimelineRuler__label--center';
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
+index 5b1a6522..72bf5c55 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
+@@ -30,6 +30,28 @@
+     outline: 2px solid $euiColorDanger;
+     outline-offset: 0;
+   }
++
++  // In-progress span: striped where it isn't known whether the span still runs. The part up to
++  // the last-seen time is drawn over the stripes.
++  &--inProgress {
++    background-image:
++      repeating-linear-gradient(
++        -45deg,
++        transparent 0,
++        transparent 4px,
++        transparentize($euiColorEmptyShade, 0.3) 4px,
++        transparentize($euiColorEmptyShade, 0.3) 8px
++      );
++    overflow: hidden;
++  }
++
++  // Abandoned span: in the error color, which overrides the inline service color. The dashed
++  // outline is inside the bar, because the cell cuts off what is above and below it.
++  &--abandoned {
++    background-color: $euiColorDanger !important;
++    outline: 2px dashed $euiColorEmptyShade;
++    outline-offset: -4px;
++  }
+ }
+ 
+ // Inline duration label at the trailing edge of each bar. Muted + tabular so the
+@@ -39,3 +61,25 @@
+   font-variant-numeric: tabular-nums;
+   white-space: nowrap;
+ }
++
++// The bars of in-progress spans end at the right edge. The header and all bars of such a trace
++// leave room for the labels there, instead of each bar shrinking by the length of its own label,
++// so that the same time is at the same place in every row. In a narrow column, the bars keep most
++// of the width and long labels end in an ellipsis.
++.exploreTimelineLabelGutter {
++  padding-right: min(200px, 35%);
++
++  // Takes the space from the end of the bar to the edge of the cell. The negative margin is the
++  // padding above: a margin's percentage is relative to what the padding leaves over, 65%.
++  .exploreTimelineWaterfallBar__durationItem {
++    flex: 1 1 0;
++    min-width: 0;
++    margin-right: max(-200px, -100% * 35 / 65);
++  }
++
++  // EuiText wraps a colored text in another element, which is the one that can end in an ellipsis.
++  .exploreTimelineWaterfallBar__duration > * {
++    overflow: hidden;
++    text-overflow: ellipsis;
++  }
++}
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
+index 67885e2a..c76f8ea6 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
+@@ -41,6 +41,8 @@ describe('TimelineWaterfallBar', () => {
+       durationMs: 1500,
+       relativeStart: 1000,
+       relativeEnd: 2500,
++      isOutsideWindow: false,
++      solidPercent: 0,
+     });
+   });
+ 
+@@ -77,6 +79,8 @@ describe('TimelineWaterfallBar', () => {
+       durationMs: 1500,
+       relativeStart: 1000,
+       relativeEnd: 2500,
++      isOutsideWindow: false,
++      solidPercent: 0,
+     });
+ 
+     const { getByTestId } = render(
+@@ -156,4 +160,165 @@ describe('TimelineWaterfallBar', () => {
+       { timeout: 2000 }
+     );
+   });
++
++  describe('with an unfinished or abandoned span', () => {
++    const at = (seconds: number) => Date.parse('2026-12-23T10:00:00Z') + seconds * 1000;
++    const traceTimeRange = { startTimeMs: at(0), endTimeMs: at(100), durationMs: 100_000 };
++    const inProgressSpan: Span = {
++      spanId: 'span-1',
++      children: [],
++      startTime: '2026-12-23 10:00:20',
++      endTime: '1970-01-01 00:00:00',
++      durationInNanos: 0,
++      loadedAtMs: at(100),
++      attributes: { cicd: { span: { last_seen: at(97) * 1_000_000 } } },
++    };
++    const abandonedSpan: Span = {
++      spanId: 'span-2',
++      children: [],
++      startTime: '2026-12-23 10:00:20',
++      endTime: '2026-12-23 10:01:20',
++      durationInNanos: 60_000_000_000,
++      status: { code: 2, message: 'no ended event within 1m0s' },
++      attributes: { error: { type: 'abandoned' } },
++    };
++
++    const renderBar = (span: Span) =>
++      render(<TimelineWaterfallBar span={span} traceTimeRange={traceTimeRange} />);
++    const showTooltip = async () => {
++      fireEvent.mouseEnter(screen.getByTestId('timeline-bar-tooltip-anchor'));
++      return waitFor(
++        () => {
++          const tooltip = document.querySelector('[data-testid="timeline-tooltip-content"]');
++          expect(tooltip).toBeInTheDocument();
++          return tooltip!;
++        },
++        { timeout: 2000 }
++      );
++    };
++
++    beforeEach(() => {
++      mockUseTimelineBarRange.mockImplementation(
++        jest.requireActual('./timeline_waterfall_bar_hooks').useTimelineBarRange
++      );
++    });
++
++    it('draws an in-progress span solid up to the time it was last seen', () => {
++      renderBar(inProgressSpan);
++
++      expect(screen.getByTestId('timeline-bar')).toHaveClass(
++        'exploreTimelineWaterfallBar__bar--inProgress'
++      );
++      expect(screen.getByTestId('timeline-bar-solid')).toHaveStyle({
++        width: '96.25%', // 77 s of 80 s
++        backgroundColor: '#ff0000',
++      });
++      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe(
++        'In progress, last seen 3s ago'
++      );
++    });
++
++    it('draws no solid part without a last-seen time', () => {
++      renderBar({ ...inProgressSpan, attributes: {} });
++
++      expect(screen.getByTestId('timeline-bar')).toHaveClass(
++        'exploreTimelineWaterfallBar__bar--inProgress'
++      );
++      expect(screen.getByTestId('timeline-bar-solid')).toHaveStyle({ width: '0%' });
++      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('In progress');
++    });
++
++    it('shows the last-seen and elapsed time of an in-progress span, but no end', async () => {
++      renderBar(inProgressSpan);
++      const tooltip = await showTooltip();
++
++      expect(Array.from(tooltip.children, (line) => line.textContent)).toEqual([
++        'In progress',
++        'Start: 20000 ms',
++        'Last seen: 97000 ms',
++        'Elapsed: 80000 ms',
++      ]);
++    });
++
++    it('leaves the last-seen time out of the tooltip if there is none', async () => {
++      renderBar({ ...inProgressSpan, attributes: {} });
++      const tooltip = await showTooltip();
++
++      expect(Array.from(tooltip.children, (line) => line.textContent)).toEqual([
++        'In progress',
++        'Start: 20000 ms',
++        'Elapsed: 80000 ms',
++      ]);
++    });
++
++    it('marks an abandoned span instead of an ordinary error', () => {
++      renderBar(abandonedSpan);
++
++      const bar = screen.getByTestId('timeline-bar');
++      expect(bar).toHaveClass('exploreTimelineWaterfallBar__bar--abandoned');
++      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--error');
++      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--inProgress');
++      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('Abandoned');
++    });
++
++    it('shows the duration and the status message of an abandoned span', async () => {
++      renderBar(abandonedSpan);
++      const tooltip = await showTooltip();
++
++      expect(Array.from(tooltip.children, (line) => line.textContent)).toEqual([
++        'Abandoned',
++        'no ended event within 1m0s',
++        'Duration: 60000 ms',
++        'Start: 20000 ms',
++        'End: 80000 ms',
++      ]);
++    });
++
++    it('leaves room for the labels of in-progress spans on all bars of the trace', () => {
++      const { container, rerender } = renderBar(abandonedSpan);
++      expect(container.firstChild).not.toHaveClass('exploreTimelineLabelGutter');
++
++      rerender(
++        <TimelineWaterfallBar
++          span={abandonedSpan}
++          traceTimeRange={{ ...traceTimeRange, isOpenEnded: true }}
++        />
++      );
++      expect(container.firstChild).toHaveClass('exploreTimelineLabelGutter');
++    });
++
++    it('has the full label as a title where the label can be cut off', () => {
++      const { rerender } = render(
++        <TimelineWaterfallBar
++          span={inProgressSpan}
++          traceTimeRange={{ ...traceTimeRange, isOpenEnded: true }}
++        />
++      );
++      expect(screen.getByTestId('timeline-bar-duration')).toHaveAttribute(
++        'title',
++        'In progress, last seen 3s ago'
++      );
++
++      rerender(<TimelineWaterfallBar span={abandonedSpan} traceTimeRange={traceTimeRange} />);
++      expect(screen.getByTestId('timeline-bar-duration')).not.toHaveAttribute('title');
++    });
++
++    it('keeps the bar, label and tooltip of a finished span', async () => {
++      renderBar({ ...abandonedSpan, attributes: { error: { type: 'timeout' } } });
++
++      const bar = screen.getByTestId('timeline-bar');
++      expect(bar).toHaveClass('exploreTimelineWaterfallBar__bar--error');
++      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--abandoned');
++      expect(bar).toHaveStyle({ backgroundColor: '#ff0000' });
++      expect(screen.queryByTestId('timeline-bar-solid')).not.toBeInTheDocument();
++      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('60.00s');
++
++      const tooltip = await showTooltip();
++      expect(Array.from(tooltip.children, (line) => line.textContent)).toEqual([
++        'Duration: 60000 ms',
++        'Start: 20000 ms',
++        'End: 80000 ms',
++      ]);
++    });
++  });
+ });
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
+index e9267617..a76c7459 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
+@@ -5,9 +5,19 @@
+ 
+ import React from 'react';
+ import { EuiToolTip, EuiFlexGroup, EuiFlexItem, EuiText } from '@elastic/eui';
++import { i18n } from '@osd/i18n';
+ import classNames from 'classnames';
+ import { Span } from '../types';
+ import { TraceTimeRange } from '../../../utils/span_timerange_utils';
++import { round } from '../../../utils/helper_functions';
++import {
++  abandonedLabel,
++  formatAgo,
++  getAbandonedMessage,
++  getLastSeenMs,
++  getSpanLifecycle,
++  inProgressLabel,
++} from '../../../utils/span_lifecycle';
+ import { isSpanError } from '../../ppl_resolve_helpers';
+ import { useTimelineBarColor, useTimelineBarRange } from './timeline_waterfall_bar_hooks';
+ import './timeline_waterfall_bar.scss';
+@@ -44,7 +54,10 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+   visibleRange,
+ }) => {
+   const timelineBarColor = useTimelineBarColor(span, colorMap);
+-  const isError = isSpanError(span);
++  const lifecycle = getSpanLifecycle(span);
++  const isInProgress = lifecycle === 'in_progress';
++  const isAbandoned = lifecycle === 'abandoned';
++  const isError = isSpanError(span) && !isAbandoned;
+   const {
+     timelineBarOffsetPercent,
+     timelineBarWidthPercent,
+@@ -52,10 +65,52 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+     relativeStart,
+     relativeEnd,
+     isOutsideWindow,
++    solidPercent,
+   } = useTimelineBarRange(span, traceTimeRange, paddingPercent, visibleRange);
+ 
++  let label = formatBarDuration(durationMs);
++  let tooltipLines = [
++    `Duration: ${durationMs} ms`,
++    `Start: ${relativeStart} ms`,
++    `End: ${relativeEnd} ms`,
++  ];
++  if (isInProgress) {
++    const lastSeenMs = getLastSeenMs(span);
++    label =
++      lastSeenMs === undefined
++        ? inProgressLabel
++        : i18n.translate('explore.spanLifecycle.inProgressLastSeen', {
++            defaultMessage: 'In progress, last seen {ago} ago',
++            values: { ago: formatAgo(span.loadedAtMs - lastSeenMs) },
++          });
++    tooltipLines = [
++      inProgressLabel,
++      `Start: ${relativeStart} ms`,
++      ...(lastSeenMs === undefined
++        ? []
++        : [
++            i18n.translate('explore.spanLifecycle.lastSeenTooltip', {
++              defaultMessage: 'Last seen: {timeMs} ms',
++              values: { timeMs: `${round(lastSeenMs - traceTimeRange.startTimeMs, 3)}` },
++            }),
++          ]),
++      i18n.translate('explore.spanLifecycle.elapsedTooltip', {
++        defaultMessage: 'Elapsed: {timeMs} ms',
++        values: { timeMs: `${durationMs}` },
++      }),
++    ];
++  } else if (isAbandoned) {
++    const message = getAbandonedMessage(span);
++    label = abandonedLabel;
++    tooltipLines = [abandonedLabel, ...(message ? [message] : []), ...tooltipLines];
++  }
++
+   return (
+-    <EuiFlexGroup gutterSize="none" alignItems="center">
++    <EuiFlexGroup
++      gutterSize="none"
++      alignItems="center"
++      className={classNames({ exploreTimelineLabelGutter: traceTimeRange.isOpenEnded })}
++    >
+       <EuiFlexItem
+         grow={false}
+         style={{ width: `${paddingPercent + timelineBarOffsetPercent}%` }}
+@@ -67,6 +122,8 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+           'exploreTimelineWaterfallBar__bar--selected': isSelected,
+           'exploreTimelineWaterfallBar__bar--outside': isOutsideWindow,
+           'exploreTimelineWaterfallBar__bar--error': isError,
++          'exploreTimelineWaterfallBar__bar--inProgress': isInProgress,
++          'exploreTimelineWaterfallBar__bar--abandoned': isAbandoned,
+         })}
+         style={{
+           width: `${Math.min(
+@@ -85,34 +142,43 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+               gutterSize="none"
+               data-testid="timeline-tooltip-content"
+             >
+-              <EuiFlexItem>
+-                <EuiText size="s">Duration: {durationMs} ms</EuiText>
+-              </EuiFlexItem>
+-              <EuiFlexItem>
+-                <EuiText size="s">Start: {relativeStart} ms</EuiText>
+-              </EuiFlexItem>
+-              <EuiFlexItem>
+-                <EuiText size="s">End: {relativeEnd} ms</EuiText>
+-              </EuiFlexItem>
++              {tooltipLines.map((line, index) => (
++                <EuiFlexItem key={index}>
++                  <EuiText size="s">{line}</EuiText>
++                </EuiFlexItem>
++              ))}
+             </EuiFlexGroup>
+           }
+         >
+           <div
+             style={{ height: '1.25rem', width: '100%' }}
+             data-test-subj="timeline-bar-tooltip-anchor"
+-          />
++          >
++            {isInProgress && (
++              <div
++                style={{
++                  height: '100%',
++                  width: `${solidPercent}%`,
++                  backgroundColor: timelineBarColor,
++                }}
++                data-test-subj="timeline-bar-solid"
++              />
++            )}
++          </div>
+         </EuiToolTip>
+       </EuiFlexItem>
+       {/* Inline duration at the bar's trailing edge — reads with the bar instead
+           of forcing the eye out to a far-right Duration gutter. */}
+-      <EuiFlexItem grow={false}>
++      <EuiFlexItem grow={false} className="exploreTimelineWaterfallBar__durationItem">
+         <EuiText
+           size="xs"
+           color="subdued"
+           className="exploreTimelineWaterfallBar__duration"
++          // Only in such a trace can the label be cut off.
++          title={traceTimeRange.isOpenEnded ? label : undefined}
+           data-test-subj="timeline-bar-duration"
+         >
+-          {formatBarDuration(durationMs)}
++          {label}
+         </EuiText>
+       </EuiFlexItem>
+     </EuiFlexGroup>
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
+index 79fa631a..a827ecf8 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
+@@ -5,7 +5,10 @@
+ 
+ import { renderHook } from '@testing-library/react';
+ import { useTimelineBarColor, useTimelineBarRange } from './timeline_waterfall_bar_hooks';
+-import { calculateSpanTimeRange } from '../../../utils/span_timerange_utils';
++import {
++  calculateSpanTimeRange,
++  parseHighPrecisionTimestamp,
++} from '../../../utils/span_timerange_utils';
+ import { resolveServiceNameFromSpan } from '../../ppl_resolve_helpers';
+ import { Span } from '../types';
+ 
+@@ -102,6 +105,7 @@ describe('timeline_waterfall_bar_hooks', () => {
+         relativeStart: 1000, // 2000 - 1000
+         relativeEnd: 2000, // 3000 - 1000
+         isOutsideWindow: false,
++        solidPercent: 0,
+       });
+     });
+ 
+@@ -133,6 +137,7 @@ describe('timeline_waterfall_bar_hooks', () => {
+         relativeStart: 0,
+         relativeEnd: 500,
+         isOutsideWindow: false,
++        solidPercent: 0,
+       });
+     });
+ 
+@@ -152,6 +157,7 @@ describe('timeline_waterfall_bar_hooks', () => {
+         relativeStart: 4000, // 5000 - 1000
+         relativeEnd: 5000, // 6000 - 1000
+         isOutsideWindow: false,
++        solidPercent: 0,
+       });
+     });
+ 
+@@ -171,6 +177,7 @@ describe('timeline_waterfall_bar_hooks', () => {
+         relativeStart: 1000,
+         relativeEnd: 2000,
+         isOutsideWindow: false,
++        solidPercent: 0,
+       });
+     });
+ 
+@@ -209,5 +216,64 @@ describe('timeline_waterfall_bar_hooks', () => {
+ 
+       expect(result.current.isOutsideWindow).toBe(true);
+     });
++
++    describe('solidPercent of an in-progress span', () => {
++      const at = (seconds: number) => Date.parse('2026-12-23T10:00:00Z') + seconds * 1000;
++      const rangeOf = (startSeconds: number, endSeconds: number) => ({
++        startTimeMs: at(startSeconds),
++        endTimeMs: at(endSeconds),
++        durationMs: (endSeconds - startSeconds) * 1000,
++      });
++      // Starts 20 s into a trace that was loaded after 100 s.
++      const inProgressSpan = (lastSeenSeconds?: number): Span => ({
++        spanId: 'span-1',
++        children: [],
++        startTime: '2026-12-23 10:00:20',
++        endTime: '1970-01-01 00:00:00',
++        loadedAtMs: at(100),
++        attributes:
++          lastSeenSeconds === undefined
++            ? {}
++            : { cicd: { span: { last_seen: at(lastSeenSeconds) * 1_000_000 } } },
++      });
++      const solidPercent = (span: Span, visibleRange?: ReturnType<typeof rangeOf>) =>
++        renderHook(() => useTimelineBarRange(span, rangeOf(0, 100), 2, visibleRange)).result.current
++          .solidPercent;
++
++      beforeEach(() => {
++        const actual = jest.requireActual('../../../utils/span_timerange_utils');
++        mockCalculateSpanTimeRange.mockImplementation(actual.calculateSpanTimeRange);
++        (parseHighPrecisionTimestamp as jest.Mock).mockImplementation(
++          actual.parseHighPrecisionTimestamp
++        );
++      });
++
++      it('ends at the time the span was last seen', () => {
++        expect(solidPercent(inProgressSpan(80))).toBeCloseTo(75); // 60 s of 80 s
++      });
++
++      it('is 0 without a last-seen time', () => {
++        expect(solidPercent(inProgressSpan())).toBe(0);
++      });
++
++      it('ends at the same time when only the end of the bar is visible', () => {
++        // The bar is drawn from 60 s to 100 s.
++        expect(solidPercent(inProgressSpan(80), rangeOf(60, 100))).toBeCloseTo(50);
++      });
++
++      it('ends at the same time when only the middle of the bar is visible', () => {
++        // The bar is drawn from 60 s to 90 s.
++        expect(solidPercent(inProgressSpan(75), rangeOf(60, 90))).toBeCloseTo(50);
++      });
++
++      it('fills or leaves out the visible part when the last-seen time is outside of it', () => {
++        expect(solidPercent(inProgressSpan(80), rangeOf(30, 60))).toBe(100);
++        expect(solidPercent(inProgressSpan(40), rangeOf(60, 100))).toBe(0);
++      });
++
++      it('is 100 for a span that has just started', () => {
++        expect(solidPercent({ ...inProgressSpan(20), loadedAtMs: at(20) })).toBe(100);
++      });
++    });
+   });
+ });
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.ts
+index 425d70d8..382af3f6 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.ts
+@@ -8,6 +8,7 @@ import { Span } from '../types';
+ import { resolveServiceNameFromSpan } from '../../ppl_resolve_helpers';
+ import { calculateSpanTimeRange, TraceTimeRange } from '../../../utils/span_timerange_utils';
+ import { round } from '../../../utils/helper_functions';
++import { getLastSeenMs } from '../../../utils/span_lifecycle';
+ 
+ interface TimelineBarRange {
+   timelineBarOffsetPercent: number;
+@@ -17,8 +18,22 @@ interface TimelineBarRange {
+   relativeEnd: number;
+   /** True when the span falls entirely outside the current visible window. */
+   isOutsideWindow: boolean;
++  /** Share of the visible bar up to when the span was last seen; 0 if that isn't known. */
++  solidPercent: number;
+ }
+ 
++const getSolidPercent = (
++  lastSeenMs: number | undefined,
++  barStartMs: number,
++  barEndMs: number
++): number => {
++  if (lastSeenMs === undefined) return 0;
++  // A span that has just started
++  if (barEndMs <= barStartMs) return 100;
++  const percent = ((lastSeenMs - barStartMs) / (barEndMs - barStartMs)) * 100;
++  return round(Math.max(0, Math.min(100, percent)), 2);
++};
++
+ export const useTimelineBarColor = (span: Span, colorMap?: Record<string, string>): string => {
+   return useMemo(() => {
+     const serviceName = resolveServiceNameFromSpan(span) || span.serviceName || 'unknown';
+@@ -39,6 +54,7 @@ export const useTimelineBarRange = (
+     startTimeMs: spanStartTime,
+     endTimeMs: spanEndTime,
+   } = useMemo(() => calculateSpanTimeRange(span), [span]);
++  const lastSeenTime = useMemo(() => getLastSeenMs(span), [span]);
+   const { startTimeMs: traceStartTime } = traceTimeRange;
+ 
+   return useMemo(() => {
+@@ -60,11 +76,18 @@ export const useTimelineBarRange = (
+       relativeStart: round(spanStartTime - traceStartTime, 3),
+       relativeEnd: round(spanEndTime - traceStartTime, 3),
+       isOutsideWindow: spanEndTime < windowStart || spanStartTime > windowEnd,
++      // The bar is cut off at the edges of the window, so the solid part is measured within it.
++      solidPercent: getSolidPercent(
++        lastSeenTime,
++        Math.max(spanStartTime, windowStart),
++        Math.min(spanEndTime, windowEnd)
++      ),
+     };
+   }, [
+     spanDuration,
+     spanStartTime,
+     spanEndTime,
++    lastSeenTime,
+     traceStartTime,
+     paddingPercent,
+     visibleRange,
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.test.ts
+index de5a193c..5db841fb 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.test.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.test.ts
+@@ -136,6 +136,37 @@ describe('applySpanFilters', () => {
+     expect(result.map((s) => s.spanId)).toEqual(['b', 'c']);
+   });
+ 
++  describe('with an in-progress and an abandoned span', () => {
++    const spans: ParsedHit[] = [
++      {
++        spanId: 'in-progress',
++        children: [],
++        startTime: '2026-12-23 10:00:20',
++        endTime: '1970-01-01 00:00:00',
++        // Some producers calculate it with the unset end time.
++        durationInNanos: 60e9,
++      },
++      {
++        spanId: 'abandoned',
++        children: [],
++        startTime: '2026-12-23 10:00:20',
++        endTime: '2026-12-23 10:01:20',
++        durationInNanos: 60e9,
++        'status.code': 2,
++        attributes: { error: { type: 'abandoned' } },
++      },
++    ];
++
++    it.each([
++      ['durationMin', 5e6],
++      ['isError', true],
++    ])('should keep only the abandoned span with the filter %s', (field, value) => {
++      expect(applySpanFilters(spans, [{ field, value }]).map((s) => s.spanId)).toEqual([
++        'abandoned',
++      ]);
++    });
++  });
++
+   it('should support the != operator on attribute filters', () => {
+     const result = applySpanFilters(mockSpans, [
+       { field: 'serviceName', value: 'user-service', operator: '!=' },
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.ts
+index e75421b3..9bf86a40 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/utils.ts
+@@ -6,6 +6,7 @@
+ import { ParsedHit } from './types';
+ import { isSpanError, extractStatusCode } from '../ppl_resolve_helpers';
+ import { extractSpanDuration } from '../../utils/span_data_utils';
++import { getSpanLifecycle } from '../../utils/span_lifecycle';
+ 
+ /** Client-side filter field for a minimum span duration (value in nanoseconds). */
+ export const DURATION_MIN_FILTER_FIELD = 'durationMin';
+@@ -29,6 +30,10 @@ export const parseHits = (payloadData: string): ParsedHit[] => {
+   }
+ };
+ 
++/** An in-progress span has no duration yet, so it doesn't have any minimum duration either. */
++export const hasMinDuration = (span: any, minNanos: number): boolean =>
++  getSpanLifecycle(span) !== 'in_progress' && extractSpanDuration(span) >= minNanos;
++
+ export const applySpanFilters = (
+   spans: ParsedHit[],
+   filters: Array<{ field: string; value: any; operator?: '=' | '!=' }>
+@@ -41,7 +46,7 @@ export const applySpanFilters = (
+         return isStatusMatch(span, field, value);
+       }
+       if (field === DURATION_MIN_FILTER_FIELD) {
+-        return extractSpanDuration(span) >= (value as number);
++        return hasMinDuration(span, value as number);
+       }
+       const spanValue = field.includes('.')
+         ? field.split('.').reduce((obj, key) => obj?.[key], span)
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
+index 13734210..7a329fdc 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
+@@ -4,6 +4,7 @@
+  */
+ 
+ import { render, screen, fireEvent } from '@testing-library/react';
++import moment from 'moment-timezone';
+ import { SpanOverviewTab } from './span_overview_tab';
+ 
+ // Mock clipboard API for copy functionality
+@@ -13,26 +14,9 @@ Object.assign(navigator, {
+   },
+ });
+ 
+-// Mock moment to have consistent time formatting in tests
+-jest.mock('moment', () => {
+-  const actualMoment = jest.requireActual('moment');
+-  return (date?: any) => {
+-    if (date) {
+-      const momentInstance = actualMoment(date);
+-      // Mock specific format methods for consistent testing
+-      momentInstance.format = jest.fn((format: string) => {
+-        if (format === 'MMM D') return 'Jan 15';
+-        if (format === 'HH:mm:ss.SSS') return '14:30:45.123';
+-        return momentInstance.format(format);
+-      });
+-      return momentInstance;
+-    }
+-    return actualMoment();
+-  };
+-});
+-
+ // Mock helper functions
+ jest.mock('../../utils/helper_functions', () => ({
++  ...jest.requireActual('../../utils/helper_functions'),
+   nanoToMilliSec: jest.fn((nanos: number) => nanos / 1000000),
+   formatSpanDuration: jest.fn((nanos: number) => `${nanos} ns`),
+   isEmpty: jest.fn((obj: any) => {
+@@ -53,6 +37,7 @@ describe('SpanOverviewTab', () => {
+ 
+   beforeEach(() => {
+     jest.clearAllMocks();
++    moment.tz.setDefault('UTC');
+   });
+ 
+   describe('when no span is selected', () => {
+@@ -245,6 +230,100 @@ describe('SpanOverviewTab', () => {
+     });
+   });
+ 
++  describe('with an in-progress span', () => {
++    const inProgressSpan = {
++      spanId: 'test-span',
++      name: 'test',
++      startTime: '2026-12-23 10:00:20.5',
++      endTime: '1970-01-01 00:00:00',
++      durationInNanos: 0,
++      'status.code': 0,
++      loadedAtMs: Date.parse('2026-12-23T10:05:00Z'),
++      attributes: {
++        cicd: { span: { last_seen: Date.parse('2026-12-23T10:04:57.250Z') * 1_000_000 } },
++      },
++    };
++    const getField = (label: string) => screen.getByText(label).closest('div')!.parentElement!;
++
++    it('shows the state, the time so far and when the span was last seen', () => {
++      render(<SpanOverviewTab selectedSpan={inProgressSpan} />);
++
++      expect(getField('Span status')).toHaveTextContent(/^Span statusIn progress$/);
++      expect(getField('Duration')).toHaveTextContent(/^Duration4 min so far$/);
++      expect(getField('Start time')).toHaveTextContent(/^Start timeDec 23 @ 10:00:20.500$/);
++      expect(getField('Last seen')).toHaveTextContent(/^Last seenDec 23 @ 10:04:57.250$/);
++    });
++
++    it('shows the last-seen time in the same time zone as the start time', () => {
++      // A start time without a zone is UTC, but is shown as it is in every time zone.
++      moment.tz.setDefault('America/New_York');
++      render(<SpanOverviewTab selectedSpan={inProgressSpan} />);
++
++      expect(getField('Start time')).toHaveTextContent('Dec 23 @ 10:00:20.500');
++      expect(getField('Last seen')).toHaveTextContent('Dec 23 @ 10:04:57.250');
++    });
++
++    it('leaves the last-seen time out if there is none', () => {
++      render(<SpanOverviewTab selectedSpan={{ ...inProgressSpan, attributes: {} }} />);
++
++      expect(screen.queryByText('Last seen')).not.toBeInTheDocument();
++      expect(getField('Duration')).toHaveTextContent(/^Duration4 min so far$/);
++    });
++
++    it('does not call an unfinished request a success', () => {
++      render(
++        <SpanOverviewTab
++          selectedSpan={{ ...inProgressSpan, attributes: { 'http.request.method': 'GET' } }}
++        />
++      );
++
++      expect(getField('Request code')).toHaveTextContent(/^Request codeIn progress$/);
++    });
++  });
++
++  describe('with an abandoned span', () => {
++    const abandonedSpan = {
++      spanId: 'test-span',
++      name: 'sign',
++      startTime: '2026-12-23 10:00:20',
++      endTime: '2026-12-23 10:01:20',
++      durationInNanos: 60_000_000_000,
++      status: { code: 2, message: 'no ended event within 1m0s' },
++      'status.code': 2,
++      attributes: { error: { type: 'abandoned' } },
++    };
++
++    it('shows the state with the status message and keeps the link to the errors', () => {
++      render(
++        <SpanOverviewTab
++          selectedSpan={abandonedSpan}
++          onSwitchToErrorsTab={mockOnSwitchToErrorsTab}
++        />
++      );
++
++      expect(screen.getByText('Abandoned')).toBeInTheDocument();
++      expect(screen.getByText('no ended event within 1m0s')).toBeInTheDocument();
++      expect(screen.queryByText('Error')).not.toBeInTheDocument();
++      expect(screen.getByText('60000000000 ns')).toBeInTheDocument();
++      expect(screen.queryByText('Last seen')).not.toBeInTheDocument();
++
++      fireEvent.click(screen.getByText('View errors'));
++      expect(mockOnSwitchToErrorsTab).toHaveBeenCalledTimes(1);
++    });
++
++    it('shows an ordinary error with its status only', () => {
++      render(
++        <SpanOverviewTab
++          selectedSpan={{ ...abandonedSpan, attributes: { error: { type: 'timeout' } } }}
++        />
++      );
++
++      expect(screen.getByText('Error')).toBeInTheDocument();
++      expect(screen.queryByText('Abandoned')).not.toBeInTheDocument();
++      expect(screen.queryByText('no ended event within 1m0s')).not.toBeInTheDocument();
++    });
++  });
++
+   describe('HTTP requests & response section', () => {
+     it('renders HTTP section when HTTP attributes are present', () => {
+       const span = {
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
+index 9a06ca70..869dd40f 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
+@@ -20,6 +20,15 @@ import { i18n } from '@osd/i18n';
+ import moment from 'moment';
+ import { formatSpanDuration, isEmpty } from '../../utils/helper_functions';
+ import { extractSpanDuration, extractHttpStatusCode } from '../../utils/span_data_utils';
++import {
++  abandonedLabel,
++  formatAgo,
++  getAbandonedMessage,
++  getLastSeenMs,
++  getSpanLifecycle,
++  inProgressLabel,
++} from '../../utils/span_lifecycle';
++import { calculateSpanTimeRange } from '../../utils/span_timerange_utils';
+ import { isSpanError, resolveServiceNameFromSpan } from '../ppl_resolve_helpers';
+ import './span_tabs.scss';
+ import { getStatusCodeColor } from '../../../../../../../components/data_table/table_cell/trace_utils/trace_utils';
+@@ -76,6 +85,33 @@ const OverviewField: React.FC<OverviewFieldProps> = ({
+   </div>
+ );
+ 
++const formatTime = (time: moment.MomentInput): string =>
++  `${moment(time).format('MMM D')} @ ${moment(time).format('HH:mm:ss.SSS')}`;
++
++/** The fields of an in-progress span that take the place of its duration. */
++const getProgress = (span: any) => {
++  const { startTimeMs, durationMs } = calculateSpanTimeRange(span);
++  const lastSeenMs = getLastSeenMs(span);
++
++  return {
++    elapsed:
++      span.loadedAtMs === undefined
++        ? inProgressLabel
++        : i18n.translate('explore.spanLifecycle.elapsedSoFar', {
++            defaultMessage: '{elapsed} so far',
++            values: { elapsed: formatAgo(durationMs) },
++          }),
++    // Counted from the start time as it is displayed: a start time without a time zone is UTC, but
++    // is shown unconverted. Off by an hour if the clocks change between start and last seen.
++    lastSeen:
++      lastSeenMs === undefined
++        ? undefined
++        : formatTime(
++            moment(span.startTime).add(Math.round(lastSeenMs) - Math.floor(startTimeMs), 'ms')
++          ),
++  };
++};
++
+ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+   selectedSpan,
+   onSwitchToErrorsTab,
+@@ -91,6 +127,7 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+     const duration = extractSpanDuration(selectedSpan);
+     const startTime = selectedSpan.startTime;
+     const hasError = isSpanError(selectedSpan);
++    const lifecycle = getSpanLifecycle(selectedSpan);
+ 
+     // Extract HTTP-specific attributes
+     const httpMethod =
+@@ -105,6 +142,9 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+       duration,
+       startTime,
+       hasError,
++      lifecycle,
++      progress: lifecycle === 'in_progress' ? getProgress(selectedSpan) : undefined,
++      abandonedMessage: getAbandonedMessage(selectedSpan),
+       httpMethod,
+       httpUrl,
+       httpStatusCode,
+@@ -121,8 +161,35 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+     );
+   }
+ 
+-  const { spanId, operation, duration, startTime, hasError, httpMethod, httpUrl, httpStatusCode } =
+-    spanData;
++  const {
++    spanId,
++    operation,
++    duration,
++    startTime,
++    hasError,
++    lifecycle,
++    progress,
++    abandonedMessage,
++    httpMethod,
++    httpUrl,
++    httpStatusCode,
++  } = spanData;
++
++  let statusColor = hasError ? 'danger' : 'success';
++  let statusLabel = hasError
++    ? i18n.translate('explore.spanOverviewTab.error', {
++        defaultMessage: 'Error',
++      })
++    : i18n.translate('explore.spanOverviewTab.ok', {
++        defaultMessage: 'OK',
++      });
++  if (lifecycle === 'in_progress') {
++    statusColor = 'primary';
++    statusLabel = inProgressLabel;
++  } else if (lifecycle === 'abandoned') {
++    statusColor = 'danger';
++    statusLabel = abandonedLabel;
++  }
+ 
+   return (
+     <div>
+@@ -158,13 +225,7 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+             label={i18n.translate('explore.spanOverviewTab.startTime', {
+               defaultMessage: 'Start time',
+             })}
+-            value={
+-              startTime
+-                ? `${moment(startTime).format('MMM D')} @ ${moment(startTime).format(
+-                    'HH:mm:ss.SSS'
+-                  )}`
+-                : '-'
+-            }
++            value={startTime ? formatTime(startTime) : '-'}
+           />
+         </EuiFlexItem>
+         <EuiFlexItem>
+@@ -173,31 +234,31 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+               defaultMessage: 'Span status',
+             })}
+             value={
+-              <EuiFlexGroup gutterSize="xs" alignItems="center">
+-                <EuiFlexItem grow={false}>
+-                  <EuiIcon type="dot" color={hasError ? 'danger' : 'success'} size="s" />
+-                </EuiFlexItem>
+-                <EuiFlexItem grow={false}>
+-                  <EuiText size="s">
+-                    {hasError
+-                      ? i18n.translate('explore.spanOverviewTab.error', {
+-                          defaultMessage: 'Error',
+-                        })
+-                      : i18n.translate('explore.spanOverviewTab.ok', {
+-                          defaultMessage: 'OK',
+-                        })}
+-                  </EuiText>
+-                </EuiFlexItem>
+-                {hasError && onSwitchToErrorsTab && (
++              <>
++                <EuiFlexGroup gutterSize="xs" alignItems="center">
+                   <EuiFlexItem grow={false}>
+-                    <EuiLink color="primary" onClick={onSwitchToErrorsTab}>
+-                      {i18n.translate('explore.spanOverviewTab.viewErrors', {
+-                        defaultMessage: 'View errors',
+-                      })}
+-                    </EuiLink>
++                    <EuiIcon type="dot" color={statusColor} size="s" />
+                   </EuiFlexItem>
++                  <EuiFlexItem grow={false}>
++                    <EuiText size="s">{statusLabel}</EuiText>
++                  </EuiFlexItem>
++                  {hasError && onSwitchToErrorsTab && (
++                    <EuiFlexItem grow={false}>
++                      <EuiLink color="primary" onClick={onSwitchToErrorsTab}>
++                        {i18n.translate('explore.spanOverviewTab.viewErrors', {
++                          defaultMessage: 'View errors',
++                        })}
++                      </EuiLink>
++                    </EuiFlexItem>
++                  )}
++                </EuiFlexGroup>
++                {abandonedMessage && (
++                  <>
++                    <EuiSpacer size="xs" />
++                    <EuiText size="s">{abandonedMessage}</EuiText>
++                  </>
+                 )}
+-              </EuiFlexGroup>
++              </>
+             }
+           />
+         </EuiFlexItem>
+@@ -211,10 +272,19 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+             label={i18n.translate('explore.spanOverviewTab.duration', {
+               defaultMessage: 'Duration',
+             })}
+-            value={duration ? formatSpanDuration(duration) : '-'}
++            value={progress?.elapsed ?? (duration ? formatSpanDuration(duration) : '-')}
+           />
+         </EuiFlexItem>
+-        <EuiFlexItem />
++        <EuiFlexItem>
++          {progress?.lastSeen && (
++            <OverviewField
++              label={i18n.translate('explore.spanLifecycle.lastSeen', {
++                defaultMessage: 'Last seen',
++              })}
++              value={progress.lastSeen}
++            />
++          )}
++        </EuiFlexItem>
+       </EuiFlexGroup>
+ 
+       <EuiSpacer size="l" />
+@@ -293,6 +363,8 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+                         defaultMessage: 'Error',
+                       })}
+                     </EuiBadge>
++                  ) : lifecycle === 'in_progress' ? (
++                    <EuiBadge>{inProgressLabel}</EuiBadge>
+                   ) : (
+                     <EuiBadge color="success">
+                       {i18n.translate('explore.spanOverviewTab.success', {
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.test.tsx
+index db4785b5..64ff682e 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.test.tsx
+@@ -224,6 +224,14 @@ describe('SpanRawSpanTab', () => {
+   });
+ 
+   describe('edge cases', () => {
++    it('leaves out the load time the page adds to in-progress spans', () => {
++      render(<SpanRawSpanTab selectedSpan={{ spanId: 'running', loadedAtMs: 1672531205000 }} />);
++
++      const codeElement = document.querySelector('code');
++      expect(codeElement?.textContent).toContain('running');
++      expect(codeElement?.textContent).not.toContain('loadedAtMs');
++    });
++
+     it('handles boolean span data', () => {
+       render(<SpanRawSpanTab selectedSpan={true} />);
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.tsx
+index fad6d852..e5132113 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_raw_span_tab.tsx
+@@ -27,7 +27,12 @@ export const SpanRawSpanTab: React.FC<SpanRawSpanTabProps> = ({ selectedSpan })
+   return (
+     <>
+       <EuiCodeBlock language="json" paddingSize="s" isCopyable>
+-        {JSON.stringify(selectedSpan, null, 2)}
++        {/* loadedAtMs is added by the page, not stored with the span */}
++        {JSON.stringify(
++          selectedSpan,
++          (key, value) => (key === 'loadedAtMs' ? undefined : value),
++          2
++        )}
+       </EuiCodeBlock>
+     </>
+   );
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.test.tsx
+index 6e308d6c..a401f674 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.test.tsx
+@@ -338,6 +338,11 @@ describe('span_data_utils', () => {
+       expect(attributes).not.toHaveProperty('status.message');
+     });
+ 
++    it('should leave out the load time the page adds to in-progress spans', () => {
++      const attributes = formatSpanAttributes({ kind: 'SERVER', loadedAtMs: 1672531205000 });
++      expect(attributes).toEqual({ kind: 'SERVER' });
++    });
++
+     it('should flatten nested objects', () => {
+       const spanWithNestedAttributes = {
+         spanId: 'test-span',
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.tsx
+index bc69d78e..488ff605 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_data_utils.tsx
+@@ -159,6 +159,8 @@ export const formatSpanAttributes = (span: any): Record<string, any> => {
+     'traceGroupFields.durationInNanos',
+     'status.code',
+     'status.message',
++    // Added by the page, not stored with the span
++    'loadedAtMs',
+   ]);
+ 
+   // Flatten the span object
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts
+new file mode 100644
+index 00000000..c2750a0b
+--- /dev/null
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts
+@@ -0,0 +1,248 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import {
++  formatAgo,
++  getAbandonedMessage,
++  getLastSeenMs,
++  getSpanLifecycle,
++  stampInProgressSpans,
++} from './span_lifecycle';
++
++const START = '2026-12-22 12:52:42.729780077';
++const START_MS = Date.parse('2026-12-22T12:52:42.729Z') + 0.780077;
++const UNSET_END = '1970-01-01 00:00:00';
++
++const inProgressSpan = (overrides = {}) => ({
++  spanId: 'running',
++  startTime: START,
++  endTime: UNSET_END,
++  durationInNanos: 0,
++  ...overrides,
++});
++
++const finishedSpan = (overrides = {}) => ({
++  spanId: 'finished',
++  startTime: START,
++  endTime: '2026-12-22 12:53:42.729780077',
++  durationInNanos: 60_000_000_000,
++  ...overrides,
++});
++
++const withLastSeen = (lastSeenMs: number, overrides = {}) =>
++  inProgressSpan({
++    attributes: { cicd: { span: { last_seen: lastSeenMs * 1_000_000 } } },
++    ...overrides,
++  });
++
++describe('span_lifecycle', () => {
++  describe('getSpanLifecycle', () => {
++    it.each([
++      ['PPL', UNSET_END],
++      ['ISO', '1970-01-01T00:00:00Z'],
++      ['ISO with a fraction', '1970-01-01T00:00:00.000Z'],
++      ['before 1970', '1969-12-31 23:59:59'],
++      ['a number', 0],
++      ['a numeric string', '0'],
++    ])('is in_progress when the end time is unset (%s)', (_, endTime) => {
++      expect(getSpanLifecycle(inProgressSpan({ endTime }))).toBe('in_progress');
++    });
++
++    it('is finished for an ordinary span', () => {
++      expect(getSpanLifecycle(finishedSpan())).toBe('finished');
++    });
++
++    it.each([[undefined], [null], ['']])('is finished when the end time is missing (%p)', (end) => {
++      expect(getSpanLifecycle(finishedSpan({ endTime: end }))).toBe('finished');
++      expect(
++        getSpanLifecycle(
++          finishedSpan({ endTime: end, attributes: { error: { type: 'abandoned' } } })
++        )
++      ).toBe('finished');
++    });
++
++    it.each([
++      ['nanoseconds as a number', 1797987162729780077],
++      ['nanoseconds as a string', '1797987162729780077'],
++      ['milliseconds as a number', 1797987162729],
++      ['an unreadable value', 'yesterday'],
++    ])('is finished when the end time is %s', (_, endTime) => {
++      expect(getSpanLifecycle(finishedSpan({ endTime }))).toBe('finished');
++    });
++
++    it('is finished when an unset end comes without a start time', () => {
++      expect(getSpanLifecycle(inProgressSpan({ startTime: '' }))).toBe('finished');
++    });
++
++    it.each([
++      ['nested', { attributes: { error: { type: 'abandoned' } } }],
++      ['flat under attributes', { attributes: { 'error.type': 'abandoned' } }],
++      ['flat with prefix', { 'attributes.error.type': 'abandoned' }],
++    ])('is abandoned when error.type says so (%s)', (_, attributes) => {
++      expect(getSpanLifecycle(finishedSpan(attributes))).toBe('abandoned');
++    });
++
++    it('is finished for another error.type', () => {
++      expect(getSpanLifecycle(finishedSpan({ attributes: { error: { type: 'timeout' } } }))).toBe(
++        'finished'
++      );
++    });
++
++    it('is in_progress for an unset end time even if error.type is abandoned', () => {
++      expect(
++        getSpanLifecycle(inProgressSpan({ attributes: { error: { type: 'abandoned' } } }))
++      ).toBe('in_progress');
++    });
++
++    it('reads the span from _source', () => {
++      expect(getSpanLifecycle({ _source: inProgressSpan() })).toBe('in_progress');
++    });
++
++    it('is finished when there is no span', () => {
++      expect(getSpanLifecycle(undefined)).toBe('finished');
++    });
++  });
++
++  describe('getLastSeenMs', () => {
++    const LAST_SEEN_NS = 1797987165729780077;
++    const LAST_SEEN_MS = LAST_SEEN_NS / 1_000_000;
++    const span = {
++      startTime: new Date(LAST_SEEN_MS - 3000).toISOString(),
++      endTime: UNSET_END,
++    };
++
++    it.each([
++      ['nested number', { attributes: { cicd: { span: { last_seen: LAST_SEEN_NS } } } }],
++      ['nested string', { attributes: { cicd: { span: { last_seen: `${LAST_SEEN_NS}` } } } }],
++      ['flat number', { attributes: { 'cicd.span.last_seen': LAST_SEEN_NS } }],
++      ['flat string', { attributes: { 'cicd.span.last_seen': `${LAST_SEEN_NS}` } }],
++      ['flat with prefix', { 'attributes.cicd.span.last_seen': LAST_SEEN_NS }],
++    ])('reads the attribute in ms (%s)', (_, attributes) => {
++      expect(getLastSeenMs({ ...span, ...attributes })).toBeCloseTo(LAST_SEEN_MS, 2);
++    });
++
++    it('gives the start when the attribute is before the start', () => {
++      expect(getLastSeenMs(withLastSeen(START_MS - 5000))).toBeCloseTo(START_MS, 2);
++    });
++
++    it('gives "now" when the attribute is after it', () => {
++      const loadedAtMs = START_MS + 10_000;
++      expect(getLastSeenMs(withLastSeen(START_MS + 20_000, { loadedAtMs }))).toBe(loadedAtMs);
++    });
++
++    it('applies the stamp to a span under _source', () => {
++      const hit = { _source: withLastSeen(START_MS + 20_000), loadedAtMs: START_MS + 10_000 };
++      expect(getLastSeenMs(hit)).toBe(START_MS + 10_000);
++    });
++
++    it('has no upper limit without loadedAtMs', () => {
++      expect(getLastSeenMs(withLastSeen(START_MS + 20_000))).toBeCloseTo(START_MS + 20_000, 2);
++    });
++
++    it.each([[undefined], [null], [''], ['soon']])(
++      'is undefined when the attribute is absent or unreadable (%p)',
++      (value) => {
++        expect(
++          getLastSeenMs(inProgressSpan({ attributes: { 'cicd.span.last_seen': value } }))
++        ).toBeUndefined();
++      }
++    );
++
++    it('is undefined without attributes', () => {
++      expect(getLastSeenMs(inProgressSpan())).toBeUndefined();
++      expect(getLastSeenMs(undefined)).toBeUndefined();
++    });
++  });
++
++  describe('getAbandonedMessage', () => {
++    const attributes = { error: { type: 'abandoned' } };
++
++    it('gives the status message of an abandoned span', () => {
++      expect(
++        getAbandonedMessage(finishedSpan({ attributes, status: { code: 2, message: 'no events' } }))
++      ).toBe('no events');
++      expect(getAbandonedMessage(finishedSpan({ attributes, 'status.message': 'no events' }))).toBe(
++        'no events'
++      );
++    });
++
++    it('is undefined when an abandoned span has no message', () => {
++      expect(
++        getAbandonedMessage(finishedSpan({ attributes, status: { code: 2, message: '' } }))
++      ).toBeUndefined();
++    });
++
++    it('is undefined for other spans', () => {
++      const status = { code: 2, message: 'exit code 1' };
++      expect(getAbandonedMessage(finishedSpan({ status }))).toBeUndefined();
++      expect(getAbandonedMessage(inProgressSpan({ status }))).toBeUndefined();
++    });
++  });
++
++  describe('stampInProgressSpans', () => {
++    const loadedAt = (spans: any[]) => spans.map((span) => span.loadedAtMs);
++
++    it('stamps only in-progress spans, on copies', () => {
++      const running = inProgressSpan();
++      const finished = finishedSpan();
++      const nowMs = START_MS + 90_000;
++
++      const stamped = stampInProgressSpans<any>([running, finished], nowMs);
++
++      expect(stamped[0]).toEqual({ ...running, loadedAtMs: nowMs });
++      expect(stamped[1]).toBe(finished);
++      expect(running).not.toHaveProperty('loadedAtMs');
++    });
++
++    it('uses the latest start in the trace when it is after now', () => {
++      const later = inProgressSpan({ startTime: '2026-12-22 13:00:00' });
++      const latest = Date.parse('2026-12-22T13:00:00Z');
++      expect(loadedAt(stampInProgressSpans([inProgressSpan(), later], START_MS))).toEqual([
++        latest,
++        latest,
++      ]);
++    });
++
++    it('uses the latest end in the trace when it is after now', () => {
++      const ended = finishedSpan({ endTime: '2026-12-22 13:00:00' });
++      expect(loadedAt(stampInProgressSpans([inProgressSpan(), ended], START_MS))).toEqual([
++        Date.parse('2026-12-22T13:00:00Z'),
++        undefined,
++      ]);
++    });
++
++    it('uses the latest last-seen time in the trace when it is after now', () => {
++      const seen = withLastSeen(START_MS + 30_000);
++      const [first, second] = loadedAt(stampInProgressSpans([inProgressSpan(), seen], START_MS));
++      expect(first).toBeCloseTo(START_MS + 30_000, 2);
++      expect(second).toBe(first);
++    });
++
++    it('ignores times it cannot read', () => {
++      const odd = finishedSpan({ startTime: 'yesterday', endTime: undefined });
++      const nowMs = START_MS + 1000;
++      expect(loadedAt(stampInProgressSpans([inProgressSpan(), odd], nowMs))[0]).toBe(nowMs);
++    });
++
++    it('handles an empty trace', () => {
++      expect(stampInProgressSpans([], START_MS)).toEqual([]);
++    });
++  });
++
++  describe('formatAgo', () => {
++    it.each([
++      [-5, '0s'],
++      [0, '0s'],
++      [999, '0s'],
++      [3000, '3s'],
++      [59_999, '59s'],
++      [60_000, '1 min'],
++      [4 * 60_000 + 59_999, '4 min'],
++      [90 * 60_000, '90 min'],
++    ])('formats %d ms as %s', (ms, expected) => {
++      expect(formatAgo(ms)).toBe(expected);
++    });
++  });
++});
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts
+new file mode 100644
+index 00000000..18c4460d
+--- /dev/null
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts
+@@ -0,0 +1,100 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import { i18n } from '@osd/i18n';
++import { convertTimestampToNanos } from '../traces/ppl_resolve_helpers';
++import { get, nanoToMilliSec } from './helper_functions';
++import { parseHighPrecisionTimestamp } from './span_timerange_utils';
++
++export type SpanLifecycle = 'in_progress' | 'abandoned' | 'finished';
++
++export const inProgressLabel = i18n.translate('explore.spanLifecycle.inProgress', {
++  defaultMessage: 'In progress',
++});
++
++export const abandonedLabel = i18n.translate('explore.spanLifecycle.abandoned', {
++  defaultMessage: 'Abandoned',
++});
++
++/**
++ * The one rule for the state of a span. A span without any end time counts as finished, so that
++ * data which simply lacks end times doesn't start to read "in progress".
++ */
++export function getSpanLifecycle(span: any): SpanLifecycle {
++  const { startTime, endTime } = getSource(span);
++  const endMs = toMs(endTime);
++
++  if (endMs === undefined) return 'finished';
++  // An unset end time (0 in OTLP) is stored as 1970-01-01T00:00:00Z.
++  if (endMs <= 0) return toMs(startTime) === undefined ? 'finished' : 'in_progress';
++  return getAttribute(span, 'error.type') === 'abandoned' ? 'abandoned' : 'finished';
++}
++
++/**
++ * When the span's producer was last heard from, kept between the span's start and the time the
++ * page loaded it, because the three times come from different clocks.
++ */
++export function getLastSeenMs(span: any): number | undefined {
++  const lastSeenNanos = getAttribute(span, 'cicd.span.last_seen');
++  if (lastSeenNanos === undefined || lastSeenNanos === null || lastSeenNanos === '') {
++    return undefined;
++  }
++
++  const lastSeenMs = Number(lastSeenNanos) / 1_000_000;
++  if (!Number.isFinite(lastSeenMs)) return undefined;
++
++  const startMs = toMs(getSource(span).startTime) ?? -Infinity;
++  return Math.min(Math.max(lastSeenMs, startMs), span.loadedAtMs ?? Infinity);
++}
++
++/** The status message of an abandoned span, which says why it was given up on. */
++export function getAbandonedMessage(span: any): string | undefined {
++  if (getSpanLifecycle(span) !== 'abandoned') return undefined;
++
++  const source = getSource(span);
++  return source['status.message'] || source.status?.message || undefined;
++}
++
++/**
++ * Adds `loadedAtMs`, the "now" that all unfinished spans of a trace are drawn up to. It is at
++ * least the latest time in the trace, in case the clock of a producer is ahead of the browser's.
++ */
++export function stampInProgressSpans<T>(spans: T[], nowMs: number): T[] {
++  const loadedAtMs = spans.reduce((latest, span) => {
++    const { startTime, endTime } = getSource(span);
++    const times = [toMs(startTime), toMs(endTime), getLastSeenMs(span)];
++    return Math.max(latest, ...times.map((time) => time ?? -Infinity));
++  }, nowMs);
++
++  return spans.map((span) =>
++    getSpanLifecycle(span) === 'in_progress' ? { ...span, loadedAtMs } : span
++  );
++}
++
++/** A short age or elapsed time, for example "3s" or "4 min". */
++export function formatAgo(ms: number): string {
++  const seconds = Math.max(0, Math.floor(ms / 1000));
++  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)} min`;
++}
++
++const getSource = (span: any): any => span?._source ?? span ?? {};
++
++/** Reads a span attribute, stored under its dotted name or as nested objects. */
++const getAttribute = (span: any, name: string): any => {
++  const source = getSource(span);
++  return source[`attributes.${name}`] ?? source.attributes?.[name] ?? get(source.attributes, name);
++};
++
++/** The time in ms since the epoch, or undefined if it is missing or can't be read. */
++const toMs = (time: unknown): number | undefined => {
++  if (time === undefined || time === null || time === '') return undefined;
++
++  // OTel field names (`endTimeUnixNano`) can hold numbers, which the timestamp parser can't read.
++  const isNumeric = typeof time === 'number' || /^\d+$/.test(String(time));
++  const ms = isNumeric
++    ? nanoToMilliSec(convertTimestampToNanos(time as number | string))
++    : parseHighPrecisionTimestamp(String(time));
++  return Number.isFinite(ms) ? ms : undefined;
++};
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.test.ts
+index d59a1227..75e6548a 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.test.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.test.ts
+@@ -99,6 +99,23 @@ describe('span_timerange_utils', () => {
+       expect(result.endTimeMs).toBe(1672531201000);
+       expect(result.durationMs).toBe(500);
+     });
++
++    it('should end an in-progress span at the time the page loaded it', () => {
++      const span: Span = {
++        spanId: 'test',
++        children: [],
++        startTime: '2023-01-01 00:00:00.5',
++        endTime: '1970-01-01 00:00:00',
++        durationInNanos: 0,
++        loadedAtMs: 1672531204000,
++      } as Span;
++
++      expect(calculateSpanTimeRange(span)).toEqual({
++        startTimeMs: 1672531200500,
++        endTimeMs: 1672531204000,
++        durationMs: 3500,
++      });
++    });
+   });
+ 
+   describe('calculateTraceTimeRange', () => {
+@@ -128,5 +145,30 @@ describe('span_timerange_utils', () => {
+       expect(result.endTimeMs).toBe(1672531202000);
+       expect(result.durationMs).toBe(2000);
+     });
++
++    it('should include the time an in-progress span was loaded', () => {
++      const spans: Span[] = [
++        {
++          spanId: 'running',
++          children: [],
++          startTime: '2023-01-01 00:00:00',
++          endTime: '1970-01-01 00:00:00',
++          loadedAtMs: 1672531205000,
++        } as Span,
++        {
++          spanId: 'finished',
++          children: [],
++          startTime: '2023-01-01 00:00:01',
++          endTime: '2023-01-01 00:00:02',
++        } as Span,
++      ];
++
++      expect(calculateTraceTimeRange(spans)).toEqual({
++        startTimeMs: 1672531200000,
++        endTimeMs: 1672531205000,
++        durationMs: 5000,
++        isOpenEnded: true,
++      });
++    });
+   });
+ });
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.ts
+index daf82dc5..9885d702 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.ts
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_timerange_utils.ts
+@@ -14,15 +14,27 @@ export interface SpanTimeRange {
+   endTimeMs: number;
+ }
+ 
+-export type TraceTimeRange = SpanTimeRange;
++export interface TraceTimeRange extends SpanTimeRange {
++  /** Set if a span of the trace is in progress, so that the range ends when the page loaded it. */
++  isOpenEnded?: boolean;
++}
++
++// Only in-progress spans have a loadedAtMs (see stampInProgressSpans); it stands in for their
++// unset end time.
++const getSpanEndMs = (span: Span): number =>
++  span.loadedAtMs ?? parseHighPrecisionTimestamp(span.endTime);
+ 
+ export const calculateSpanTimeRange = (span: Span): SpanTimeRange => {
+   const startTimeMs = round(parseHighPrecisionTimestamp(span.startTime), 3);
+-  const endTimeMs = round(parseHighPrecisionTimestamp(span.endTime), 3);
++  const endTimeMs = round(getSpanEndMs(span), 3);
+ 
+   let durationMs = 0;
+-  // If both timestamps have nanosecond precision, use duration calculated from start and end
+-  if (hasNanosecondPrecision(startTimeMs) && hasNanosecondPrecision(endTimeMs)) {
++  // If both timestamps have nanosecond precision, use duration calculated from start and end.
++  // An in-progress span has no duration field to fall back to.
++  if (
++    span.loadedAtMs !== undefined ||
++    (hasNanosecondPrecision(startTimeMs) && hasNanosecondPrecision(endTimeMs))
++  ) {
+     durationMs = round(endTimeMs - startTimeMs, 3);
+   } else {
+     // fallback to duration from span field
+@@ -48,7 +60,7 @@ export const calculateTraceTimeRange = (spans: Span[]): TraceTimeRange => {
+ 
+   spans.forEach((span) => {
+     const startTime = parseHighPrecisionTimestamp(span.startTime);
+-    const endTime = parseHighPrecisionTimestamp(span.endTime);
++    const endTime = getSpanEndMs(span);
+ 
+     if (startTime < minStartTime) {
+       minStartTime = startTime;
+@@ -69,6 +81,7 @@ export const calculateTraceTimeRange = (spans: Span[]): TraceTimeRange => {
+     durationMs,
+     startTimeMs,
+     endTimeMs,
++    ...(spans.some((span) => span.loadedAtMs !== undefined) && { isOpenEnded: true }),
+   };
+ };
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
+index ff600a05..5590c8d4 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
+@@ -90,6 +90,7 @@ jest.mock('./public/traces/span_detail_panel', () => ({
+       <button onClick={() => onSpanSelect && onSpanSelect('test-span-id')}>Select Span</button>
+       <div>Selected: {selectedSpanId || 'none'}</div>
+       <div>Data count: {JSON.parse(payloadData || '[]').length}</div>
++      <div data-testid="payload">{payloadData}</div>
+     </div>
+   ),
+ }));
+@@ -104,6 +105,15 @@ jest.mock('./public/traces/span_detail_tabs', () => ({
+       >
+         Add span filter
+       </button>
++      <button onClick={() => addSpanFilter('isError', true)} data-test-subj="addErrorFilterButton">
++        Add error filter
++      </button>
++      <button
++        onClick={() => addSpanFilter('durationMin', 1_000_000)}
++        data-test-subj="addDurationFilterButton"
++      >
++        Add duration filter
++      </button>
+     </div>
+   ),
+ }));
+@@ -614,6 +624,83 @@ describe('TraceDetails', () => {
+     expect(screen.queryByText('span-1')).not.toBeInTheDocument();
+   });
+ 
++  describe('with an in-progress span', () => {
++    const NOW = Date.parse('2023-01-01T00:01:00Z');
++    const loadedAtMs = () =>
++      JSON.parse(document.querySelector('[data-testid="payload"]')!.textContent!).map(
++        (span: any) => span.loadedAtMs
++      );
++    let dateNow: jest.SpyInstance;
++
++    beforeEach(() => {
++      // An earlier test leaves this mock throwing.
++      jest
++        .requireMock('./public/traces/generate_color_map')
++        .generateColorMap.mockImplementation(() => ({}));
++      dateNow = jest.spyOn(Date, 'now').mockReturnValue(NOW);
++      mockTransformPPLDataToTraceHits.mockImplementation(() => [
++        { ...mockTraceData[0], endTime: '1970-01-01 00:00:00', status: { code: 2 } },
++        mockTraceData[1],
++      ]);
++    });
++
++    afterEach(() => {
++      dateNow.mockRestore();
++    });
++
++    const renderTrace = async () => {
++      render(
++        <Router history={createMemoryHistory()}>
++          <TraceDetails />
++        </Router>
++      );
++      await waitFor(() => {
++        expect(document.querySelector('[data-testid="payload"]')).toBeInTheDocument();
++      });
++    };
++
++    it('stamps it with the time the response arrived', async () => {
++      await renderTrace();
++      expect(loadedAtMs()).toEqual([NOW, undefined]);
++    });
++
++    it('keeps that time when a client-side filter changes', async () => {
++      await renderTrace();
++
++      dateNow.mockReturnValue(NOW + 30_000);
++      fireEvent.click(screen.getByTestId('addErrorFilterButton'));
++
++      await waitFor(() => expect(loadedAtMs()).toHaveLength(1));
++      expect(loadedAtMs()).toEqual([NOW]);
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(1);
++    });
++
++    it('leaves it out when a minimum duration is set', async () => {
++      mockTransformPPLDataToTraceHits.mockImplementation(() =>
++        [
++          { ...mockTraceData[0], endTime: '1970-01-01 00:00:00' },
++          { ...mockTraceData[1], attributes: { error: { type: 'abandoned' } } },
++        ].map((span) => ({ ...span, durationInNanos: 5_000_000 }))
++      );
++      await renderTrace();
++      expect(loadedAtMs()).toEqual([NOW, undefined]);
++
++      fireEvent.click(screen.getByTestId('addDurationFilterButton'));
++
++      await waitFor(() => expect(loadedAtMs()).toEqual([undefined]));
++    });
++
++    it('takes a new time when the spans are fetched again', async () => {
++      await renderTrace();
++
++      dateNow.mockReturnValue(NOW + 30_000);
++      fireEvent.click(screen.getByTestId('addSpanFilterButton'));
++
++      await waitFor(() => expect(loadedAtMs()).toEqual([NOW + 30_000, undefined]));
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(2);
++    });
++  });
++
+   it('handles span filtering when no filters applied', async () => {
+     mockTransformPPLDataToTraceHits.mockImplementation(() => mockTraceData);
+ 
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
+index f5130ccf..fa9f0449 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
+@@ -75,8 +75,11 @@ import { TraceLogsTab } from './public/logs/trace_logs_tab';
+ import { DataView, Dataset } from '../../../../../../data/common';
+ import { TraceDetailTab } from './constants/trace_detail_tabs';
+ import { isSpanError } from './public/traces/ppl_resolve_helpers';
+-import { extractSpanDuration } from './public/utils/span_data_utils';
+-import { DURATION_MIN_FILTER_FIELD } from './public/traces/span_detail_tables/utils';
++import { stampInProgressSpans } from './public/utils/span_lifecycle';
++import {
++  DURATION_MIN_FILTER_FIELD,
++  hasMinDuration,
++} from './public/traces/span_detail_tables/utils';
+ import { buildTraceDetailsUrl } from '../../../../components/data_table/table_cell/trace_utils/trace_utils';
+ import { validateRequiredTraceFields } from '../../../../utils/trace_field_validation';
+ import { SERVICE_NAME_FILTER_FIELD } from '../../../../utils/trace_field_constants';
+@@ -202,7 +205,13 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+ 
+   const [transformedHits, setTransformedHits] = useState<TraceHit[]>([]);
+   const [spanFilters, setSpanFilters] = useState<SpanFilter[]>([]);
+-  const [pplQueryData, setPplQueryData] = useState<PPLResponse | null>(null);
++  // Kept with the time it arrived, the "now" of in-progress spans, so that filtering the loaded
++  // spans doesn't move it.
++  const [traceResponse, setTraceResponse] = useState<{
++    data: PPLResponse;
++    receivedAtMs: number;
++  } | null>(null);
++  const pplQueryData = traceResponse?.data;
+   const [isBackgroundLoading, setIsBackgroundLoading] = useState<boolean>(false);
+   const [unfilteredHits, setUnfilteredHits] = useState<TraceHit[]>([]);
+   // Set when the span fetch itself fails (e.g. a backend query error). Kept
+@@ -325,7 +334,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+           limit: TRACE_SPAN_LIMIT,
+           filters: serverFilters,
+         });
+-        setPplQueryData(response);
++        setTraceResponse({ data: response, receivedAtMs: Date.now() });
+       } catch (err) {
+         // eslint-disable-next-line no-console
+         console.error('Failed to fetch trace data:', err);
+@@ -353,9 +362,12 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+   }, [traceId, dataset, pplService, serverFilterKey]);
+ 
+   useEffect(() => {
+-    if (!pplQueryData) return;
++    if (!traceResponse || !pplQueryData) return;
+     // Transform the PPL data to trace hits format
+-    const transformed = transformPPLDataToTraceHits(pplQueryData);
++    const transformed = stampInProgressSpans(
++      transformPPLDataToTraceHits(pplQueryData),
++      traceResponse.receivedAtMs
++    );
+     let hits = transformed.length > 0 ? transformed : [];
+ 
+     // Apply client-side filters
+@@ -365,9 +377,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+         hits = hits.filter((span: TraceHit) => isSpanError(span));
+       }
+       if (filter.field === DURATION_MIN_FILTER_FIELD) {
+-        hits = hits.filter(
+-          (span: TraceHit) => extractSpanDuration(span) >= (filter.value as number)
+-        );
++        hits = hits.filter((span: TraceHit) => hasMinDuration(span, filter.value as number));
+       }
+     });
+ 
+@@ -397,7 +407,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+     } else {
+       setFieldValidation(null);
+     }
+-  }, [pplQueryData, spanFilters]);
++  }, [traceResponse, pplQueryData, spanFilters]);
+ 
+   // Load the dataset's filterable fields (data view field list), merged UI-side
+   // with fields present in the current result. Fields starting with "_" and
+diff --git a/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx b/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx
+index fef7decb..3226d0ba 100644
+--- a/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx
++++ b/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx
+@@ -206,6 +206,26 @@ describe('TableCell', () => {
+       expect(cellContent.innerHTML).toBe('<span>2 ms</span>');
+     });
+ 
++    it('renders the state of an in-progress span on traces page', () => {
++      render(
++        <TableCell
++          {...defaultProps}
++          columnId="durationInNanos"
++          sanitizedCellValue=" - "
++          rowData={
++            {
++              _index: 'test-index',
++              _id: 'test-id',
++              _source: { startTime: '2026-12-23 10:00:20', endTime: '1970-01-01 00:00:00' },
++            } as any
++          }
++          isOnTracesPage={true}
++        />
++      );
++
++      expect(screen.getByTestId('osdDocTableCellDataField').textContent).toBe('In progress');
++    });
++
+     it('renders regular cell content when not on traces page', () => {
+       render(
+         <TableCell
+diff --git a/src/plugins/explore/public/components/data_table/table_cell/table_cell.tsx b/src/plugins/explore/public/components/data_table/table_cell/table_cell.tsx
+index 4f6d99c6..ec3d7dea 100644
+--- a/src/plugins/explore/public/components/data_table/table_cell/table_cell.tsx
++++ b/src/plugins/explore/public/components/data_table/table_cell/table_cell.tsx
+@@ -76,7 +76,7 @@ export const TableCellUI = ({
+         setIsRowSelected={setIsRowSelected}
+       />
+     ) : isOnTracesPage && isDurationColumn(columnId) ? (
+-      <DurationTableCell sanitizedCellValue={sanitizedCellValue} />
++      <DurationTableCell sanitizedCellValue={sanitizedCellValue} rowData={rowData} />
+     ) : (
+       <span
+         className="exploreDocTableCell__dataField"
+diff --git a/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.test.tsx b/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.test.tsx
+index 33c28dc5..7d386b5d 100644
+--- a/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.test.tsx
++++ b/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.test.tsx
+@@ -337,6 +337,31 @@ describe('trace_utils', () => {
+       render(<DurationTableCell sanitizedCellValue="90000000000" />);
+       expect(screen.getByText('1.5 min')).toBeInTheDocument();
+     });
++
++    describe('with the row', () => {
++      const getRow = (source: Record<string, unknown>) =>
++        ({
++          _index: 'otel-v1-apm-span-000001',
++          _id: '1',
++          _source: { startTime: '2026-12-23 10:00:20', ...source },
++        }) as any;
++
++      it('should show that a span is in progress', () => {
++        // The duration is missing, so the formatter returns a dash.
++        const rowData = getRow({ endTime: '1970-01-01 00:00:00' });
++        render(<DurationTableCell sanitizedCellValue=" - " rowData={rowData} />);
++        expect(screen.getByTestId('osdDocTableCellDataField').textContent).toBe('In progress');
++      });
++
++      it.each([
++        ['finished', {}],
++        ['abandoned', { attributes: { error: { type: 'abandoned' } } }],
++      ])('should show only the duration of a span that is %s', (_, source) => {
++        const rowData = getRow({ endTime: '2026-12-23 10:01:50', ...source });
++        render(<DurationTableCell sanitizedCellValue="90000000000" rowData={rowData} />);
++        expect(screen.getByTestId('osdDocTableCellDataField').textContent).toBe('1.5 min');
++      });
++    });
+   });
+ 
+   describe('buildTraceDetailsUrl', () => {
+diff --git a/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.tsx b/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.tsx
+index 94471736..cbbdc753 100644
+--- a/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.tsx
++++ b/src/plugins/explore/public/components/data_table/table_cell/trace_utils/trace_utils.tsx
+@@ -14,6 +14,10 @@ import { useTraceFlyoutContext } from '../../../../application/pages/traces/trac
+ import { validateRequiredTraceFields } from '../../../../utils/trace_field_validation';
+ import { extractFieldFromRowData } from '../../../../utils/trace_field_validation';
+ import { formatSpanDuration } from '../../../../application/pages/traces/trace_details/public/utils/helper_functions';
++import {
++  getSpanLifecycle,
++  inProgressLabel,
++} from '../../../../application/pages/traces/trace_details/public/utils/span_lifecycle';
+ 
+ export const isOnTracesPage = (): boolean => {
+   return (
+@@ -306,15 +310,22 @@ export const getStatusCodeColor = (statusCode: number | undefined): string => {
+ 
+ interface DurationTableCellProps {
+   sanitizedCellValue: string;
++  rowData?: OpenSearchSearchHit<Record<string, unknown>>;
+ }
+ 
+-export const DurationTableCell: React.FC<DurationTableCellProps> = ({ sanitizedCellValue }) => {
++export const DurationTableCell: React.FC<DurationTableCellProps> = ({
++  sanitizedCellValue,
++  rowData,
++}) => {
+   const duration = sanitizedCellValue
+     .replace(/<[^>]*>/g, '')
+     .replace(/,/g, '')
+     .trim();
+ 
+-  const durationLabel = formatSpanDuration(Number(duration));
++  const durationLabel =
++    getSpanLifecycle(rowData) === 'in_progress'
++      ? inProgressLabel
++      : formatSpanDuration(Number(duration));
+ 
+   return (
+     <span className="exploreDocTableCell__dataField" data-test-subj="osdDocTableCellDataField">
+diff --git a/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.test.tsx b/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.test.tsx
+new file mode 100644
+index 00000000..bd427aeb
+--- /dev/null
++++ b/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.test.tsx
+@@ -0,0 +1,83 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import { render, screen } from '@testing-library/react';
++import { TraceDetailsView } from './trace_details_view';
++
++const mockFetchTraceSpans = jest.fn();
++const mockServices = { data: {}, chrome: {} };
++
++jest.mock('../../../../../opensearch_dashboards_react/public', () => ({
++  useOpenSearchDashboards: () => ({ services: mockServices }),
++}));
++
++jest.mock('../../../application/context', () => ({
++  useDatasetContext: () => ({ dataset: undefined }),
++}));
++
++jest.mock('../../../application/pages/traces/trace_details/server/ppl_request_trace', () => ({
++  TracePPLService: jest.fn(() => ({ fetchTraceSpans: mockFetchTraceSpans })),
++}));
++
++jest.mock(
++  '../../../application/pages/traces/trace_details/public/traces/span_detail_panel',
++  () => ({
++    SpanDetailPanel: ({ payloadData, selectedSpanId }: any) => (
++      <div data-test-subj="spanDetailPanel" data-selected={selectedSpanId}>
++        {payloadData}
++      </div>
++    ),
++  })
++);
++
++jest.mock('../../data_table/table_cell/trace_utils/trace_utils', () => ({
++  navigateToTraceDetailsWithSpan: jest.fn(),
++}));
++
++describe('TraceDetailsView', () => {
++  const NOW = Date.parse('2023-01-01T00:01:00Z');
++  const hit = { traceId: 'trace-1', spanId: 'running' };
++  let dateNow: jest.SpyInstance;
++
++  beforeEach(() => {
++    window.history.pushState({}, '', '/app/explore/traces');
++    dateNow = jest.spyOn(Date, 'now').mockReturnValue(NOW);
++    mockFetchTraceSpans.mockResolvedValue({
++      schema: ['traceId', 'spanId', 'startTime', 'endTime'].map((name) => ({ name })),
++      datarows: [
++        ['trace-1', 'running', '2023-01-01 00:00:00', '1970-01-01 00:00:00'],
++        ['trace-1', 'finished', '2023-01-01 00:00:01', '2023-01-01 00:00:02'],
++      ],
++    });
++  });
++
++  afterEach(() => {
++    dateNow.mockRestore();
++  });
++
++  it('shows the spans of the trace and selects the span of the row', async () => {
++    render(<TraceDetailsView {...({ hit } as any)} />);
++
++    const panel = await screen.findByTestId('spanDetailPanel');
++    expect(JSON.parse(panel.textContent!)).toHaveLength(2);
++    expect(panel).toHaveAttribute('data-selected', 'running');
++  });
++
++  it('stamps in-progress spans with the time the response arrived', async () => {
++    const { rerender } = render(<TraceDetailsView {...({ hit } as any)} />);
++
++    const panel = await screen.findByTestId('spanDetailPanel');
++    const loadedAtMs = () =>
++      JSON.parse(panel.textContent!).map((span: any) => [span.spanId, span.loadedAtMs]);
++    expect(loadedAtMs()).toEqual([
++      ['running', NOW],
++      ['finished', undefined],
++    ]);
++
++    dateNow.mockReturnValue(NOW + 30_000);
++    rerender(<TraceDetailsView {...({ hit } as any)} />);
++    expect(loadedAtMs()[0]).toEqual(['running', NOW]);
++  });
++});
+diff --git a/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.tsx b/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.tsx
+index d5f2f008..3e86161b 100644
+--- a/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.tsx
++++ b/src/plugins/explore/public/components/doc_viewer/trace_details_view/trace_details_view.tsx
+@@ -19,6 +19,7 @@ import {
+   transformPPLDataToTraceHits,
+   TraceHit,
+ } from '../../../application/pages/traces/trace_details/public/traces/ppl_to_trace_hits';
++import { stampInProgressSpans } from '../../../application/pages/traces/trace_details/public/utils/span_lifecycle';
+ import { generateColorMap } from '../../../application/pages/traces/trace_details/public/traces/generate_color_map';
+ import { navigateToTraceDetailsWithSpan } from '../../data_table/table_cell/trace_utils/trace_utils';
+ 
+@@ -150,7 +151,7 @@ export function TraceDetailsView({ hit }: DocViewRenderProps) {
+           filters: [],
+         });
+ 
+-        let transformed = transformPPLDataToTraceHits(response);
++        let transformed = stampInProgressSpans(transformPPLDataToTraceHits(response), Date.now());
+         transformed = transformed.filter((transformedHit) => {
+           const hasUnixNano =
+             !!transformedHit.startTimeUnixNano && !!transformedHit.endTimeUnixNano;
+@@ -236,8 +237,7 @@ export function TraceDetailsView({ hit }: DocViewRenderProps) {
+           isGanttChartLoading={false}
+           colorMap={colorMap}
+           onSpanSelect={handleSpanClickNavigation}
+-          // @ts-expect-error TS2304 TODO(ts-error): fixme
+-          selectedSpanId={selectedSpanId || traceInfo.spanId || undefined}
++          selectedSpanId={traceInfo.spanId || undefined}
+           activeView="timeline"
+           isEmbedded={true}
+           isFlyoutPanel={true}
