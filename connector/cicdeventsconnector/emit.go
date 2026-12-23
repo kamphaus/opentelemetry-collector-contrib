@@ -60,10 +60,24 @@ func (e *emission) hasAny(spans []exportedSpan) bool {
 	})
 }
 
+// endEmission ends the emission in progress, if any. Waiting ConsumeTraces
+// calls go on once c.mu, which must be held, is released.
+func (c *cicdConnector) endEmission() {
+	if c.emitting != nil {
+		close(c.emitting.done)
+		c.emitting = nil
+	}
+}
+
 // retryState is the backoff state of a record whose emission failed.
 type retryState struct {
 	attempts int
 	next     time.Time
+}
+
+// failedAt returns r after one more failed attempt at now.
+func (r retryState) failedAt(now time.Time) retryState {
+	return retryState{attempts: r.attempts + 1, next: now.Add(backoff(r.attempts))}
 }
 
 func backoff(attempts int) time.Duration {
@@ -94,17 +108,33 @@ func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 	}
 }
 
-// tick emits the due spans in one ConsumeTraces call, then writes their
+// tick emits the due spans, then the snapshots of open spans if they are
+// enabled. Both share the emitter goroutine, so the final span of a span always
+// follows its snapshots. They are separate calls, and the outcome of the first
+// is applied before the second starts, so that a snapshot can't make a final
+// span fail or be sent again.
+func (c *cicdConnector) tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := c.now()
+	c.emitDue(ctx, now)
+	if c.cfg.EmitInProgressSpans {
+		c.emitSnapshots(ctx, now)
+	}
+}
+
+// emitDue emits the due spans in one ConsumeTraces call, then writes their
 // tombstones, the abandon times of newly abandoned records, the entries that
 // ConsumeTraces couldn't write, and the removal of expired tombstones and
 // undecodable keys in one storage commit.
 //
 // c.mu is released during ConsumeTraces, so that a slow downstream doesn't
-// block ConsumeLogs. Only the emitter goroutine calls tick, so ticks never
+// block ConsumeLogs. Only the emitter goroutine calls emitDue, so calls never
 // overlap. Events merged into a span while it is in flight are not part of
 // the emitted span: on acceptance it is tombstoned whatever its record
 // became, and later events are dropped as late. ConsumeTraces waits for the
-// outcome before it handles the exported span of a span in flight, and tick
+// outcome before it handles the exported span of a span in flight, and emitDue
 // skips the spans whose exported span is being forwarded.
 //
 // If the commit fails, the records and tombstones are left as before it, so
@@ -114,11 +144,7 @@ func (c *cicdConnector) run(ctx context.Context, done chan<- struct{}) {
 // again. If both the emission and the commit fail, the new AbandonedAt
 // isn't kept either, so the abandoned end time of that span may move to a
 // later tick.
-func (c *cicdConnector) tick(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	now := c.now()
+func (c *cicdConnector) emitDue(ctx context.Context, now time.Time) {
 	b, ok := c.collectDue(now)
 	if !ok {
 		return
@@ -130,11 +156,7 @@ func (c *cicdConnector) tick(ctx context.Context) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.emitting != nil {
-		// Waiting ConsumeTraces calls go on once c.mu is released.
-		close(c.emitting.done)
-		c.emitting = nil
-	}
+	c.endEmission()
 	if c.store == nil {
 		return
 	}
@@ -177,6 +199,12 @@ func (c *cicdConnector) tick(ctx context.Context) {
 				for _, k := range b.due {
 					c.retries[k] = c.nextRetry(k, now)
 				}
+				if c.cfg.EmitInProgressSpans {
+					// Their records don't tell that they were sent as abandoned.
+					for k := range b.abandoned {
+						c.markAbandonedSent(k)
+					}
+				}
 			}
 			maps.Copy(c.retries, retries)
 			return
@@ -187,6 +215,7 @@ func (c *cicdConnector) tick(ctx context.Context) {
 	for _, k := range deletes {
 		delete(c.entries, k)
 		delete(c.unsaved, k)
+		delete(c.snapshots, k)
 	}
 	maps.Copy(c.retries, retries)
 	c.skipped = nil
@@ -240,7 +269,7 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 	}
 
 	b.td = ptrace.NewTraces()
-	g := grouper{td: b.td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
+	g := newGrouper(b.td)
 	for _, k := range b.due {
 		rec := recs[k]
 		rs, fallback, inconsistencies := rec.BuildSpan(c.cfg.AbandonedTimeout)
@@ -302,8 +331,7 @@ func (c *cicdConnector) emit(ctx context.Context, b batch) (accepted bool) {
 
 // nextRetry returns the retry state of key after one more failed attempt at now.
 func (c *cicdConnector) nextRetry(key string, now time.Time) retryState {
-	r := c.retries[key]
-	return retryState{attempts: r.attempts + 1, next: now.Add(backoff(r.attempts))}
+	return c.retries[key].failedAt(now)
 }
 
 // dueRecord reports whether rec is due at now. A record that is due as
@@ -350,6 +378,10 @@ type grouper struct {
 	td        ptrace.Traces
 	resources map[resourceKey]ptrace.ResourceSpans
 	scopes    map[scopeKey]ptrace.ScopeSpans
+}
+
+func newGrouper(td ptrace.Traces) *grouper {
+	return &grouper{td: td, resources: map[resourceKey]ptrace.ResourceSpans{}, scopes: map[scopeKey]ptrace.ScopeSpans{}}
 }
 
 func (g *grouper) add(src ptrace.ResourceSpans) {

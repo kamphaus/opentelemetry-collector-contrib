@@ -62,6 +62,14 @@ Number of spans not yet emitted, including spans in their ended grace period and
 | ---- | ----------- | ---------- | --------- | --------- |
 | {span} | Sum | Int | false | Development |
 
+### otelcol_connector_cicdevents_snapshots_emitted
+
+Experimental: number of snapshots of open spans emitted because emit_in_progress_spans is set. spans_emitted and emit_retries don't count them.
+
+| Unit | Metric Type | Value Type | Monotonic | Stability |
+| ---- | ----------- | ---------- | --------- | --------- |
+| {snapshot} | Sum | Int | true | Development |
+
 ### otelcol_connector_cicdevents_spans_dropped
 
 Number of exported spans dropped because the connector had already emitted the span, rebuilt from its events or as abandoned

@@ -71,6 +71,14 @@ telemetry:
       sum:
         value_type: int
         monotonic: false
+    connector_cicdevents_snapshots_emitted:
+      description: "Experimental: number of snapshots of open spans emitted because emit_in_progress_spans is set. spans_emitted and emit_retries don't count them."
+      unit: "{snapshot}"
+      enabled: true
+      stability: development
+      sum:
+        value_type: int
+        monotonic: true
     connector_cicdevents_spans_dropped:
       description: Number of exported spans dropped because the connector had already emitted the span, rebuilt from its events or as abandoned
       unit: "{span}"

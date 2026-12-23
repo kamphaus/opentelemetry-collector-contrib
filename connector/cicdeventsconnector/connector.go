@@ -71,6 +71,9 @@ type cicdConnector struct {
 	entries   map[string]store.Entry
 	// retries holds the backoff state of records whose emission failed.
 	retries map[string]retryState
+	// snapshots holds what is remembered about the snapshots of open spans. It
+	// stays empty unless EmitInProgressSpans is set.
+	snapshots map[string]snapshotState
 	// skipped holds the undecodable keys found by Start, deleted by the next
 	// successful tick commit unless ConsumeLogs rewrote them first.
 	skipped []string
@@ -94,6 +97,7 @@ func newConnector(set connector.Settings, cfg *Config, next consumer.Traces) (*c
 		interval:   tickInterval,
 		entries:    map[string]store.Entry{},
 		retries:    map[string]retryState{},
+		snapshots:  map[string]snapshotState{},
 		unsaved:    map[string]struct{}{},
 		forwarding: map[string]int{},
 	}
@@ -224,6 +228,7 @@ func (c *cicdConnector) applyPuts(ctx context.Context, puts map[string]store.Ent
 			opened++
 		} else {
 			delete(c.retries, k)
+			delete(c.snapshots, k)
 		}
 		delete(c.unsaved, k)
 	}

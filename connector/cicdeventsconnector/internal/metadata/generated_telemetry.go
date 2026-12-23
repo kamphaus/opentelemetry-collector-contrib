@@ -32,6 +32,7 @@ type TelemetryBuilder struct {
 	ConnectorCicdeventsInvalidFields      metric.Int64Counter
 	ConnectorCicdeventsNameFallbacks      metric.Int64Counter
 	ConnectorCicdeventsOpenSpans          metric.Int64UpDownCounter
+	ConnectorCicdeventsSnapshotsEmitted   metric.Int64Counter
 	ConnectorCicdeventsSpansDropped       metric.Int64Counter
 	ConnectorCicdeventsSpansEmitted       metric.Int64Counter
 	ConnectorCicdeventsStartTimeFallbacks metric.Int64Counter
@@ -107,6 +108,12 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 		"otelcol_connector_cicdevents_open_spans",
 		metric.WithDescription("Number of spans not yet emitted, including spans in their ended grace period and spans awaiting an emission retry [Development]"),
 		metric.WithUnit("{span}"),
+	)
+	errs = errors.Join(errs, err)
+	builder.ConnectorCicdeventsSnapshotsEmitted, err = builder.meter.Int64Counter(
+		"otelcol_connector_cicdevents_snapshots_emitted",
+		metric.WithDescription("Experimental: number of snapshots of open spans emitted because emit_in_progress_spans is set. spans_emitted and emit_retries don't count them. [Development]"),
+		metric.WithUnit("{snapshot}"),
 	)
 	errs = errors.Join(errs, err)
 	builder.ConnectorCicdeventsSpansDropped, err = builder.meter.Int64Counter(

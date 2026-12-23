@@ -44,7 +44,8 @@ func (t *tracesInput) Shutdown(ctx context.Context) error {
 //
 // c.mu isn't held while the next consumer is called. The emitter goroutine
 // doesn't send the spans being forwarded, and a span that it is sending is
-// waited for, because the outcome decides whether the exported span is late.
+// waited for: the outcome decides whether the exported span is late, and a
+// snapshot must not arrive after the exported span.
 func (t *tracesInput) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 	c := t.cicdConnector
 	f, err := c.beginForward(ctx, exportedSpans(td))
