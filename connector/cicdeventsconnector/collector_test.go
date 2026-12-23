@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/extension"
 	"go.opentelemetry.io/collector/otelcol"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -30,13 +31,15 @@ import (
 	"go.opentelemetry.io/collector/service/telemetry/otelconftelemetry"
 	"go.uber.org/zap"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/connector/cicdeventsconnector/internal/state"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
 )
 
 // collectorConfig has the pipelines of the README's example with both inputs,
 // with timeouts short enough for a test. Its parameters are the storage
-// directory and the OTLP/HTTP endpoint.
+// directory, the OTLP/HTTP endpoint, and another setting of the connector or
+// an empty string.
 const collectorConfig = `
 extensions:
   file_storage/cicd:
@@ -52,6 +55,7 @@ connectors:
     ended_grace_period: 0s
     abandoned_timeout: 3s
     startup_grace_period: 1s
+    %s
 exporters:
   sink: {}
 service:
@@ -71,7 +75,9 @@ type runningCollector struct {
 	stop     func()
 }
 
-func startCollector(t *testing.T, storageDir string, sink *consumertest.TracesSink) *runningCollector {
+// startCollector starts a Collector that exports to sink. setting is added to
+// the connector's configuration unless it is empty.
+func startCollector(t *testing.T, storageDir, setting string, sink *consumertest.TracesSink) *runningCollector {
 	t.Helper()
 	endpoint := testutil.GetAvailableLocalAddress(t)
 	sinkFactory := exporter.NewFactory(component.MustNewType("sink"),
@@ -101,7 +107,7 @@ func startCollector(t *testing.T, storageDir string, sink *consumertest.TracesSi
 			return f, err
 		},
 		ConfigProviderSettings: otelcol.ConfigProviderSettings{ResolverSettings: confmap.ResolverSettings{
-			URIs:              []string{"yaml:" + fmt.Sprintf(collectorConfig, storageDir, endpoint)},
+			URIs:              []string{"yaml:" + fmt.Sprintf(collectorConfig, storageDir, endpoint, setting)},
 			ProviderFactories: []confmap.ProviderFactory{yamlprovider.NewFactory()},
 		}},
 		LoggingOptions:          []zap.Option{zap.WithCaller(false)},
@@ -209,7 +215,7 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 	storageDir := t.TempDir()
 	sink := new(consumertest.TracesSink)
 
-	first := startCollector(t, storageDir, sink)
+	first := startCollector(t, storageDir, "", sink)
 	first.sendLogs(t, logsOf(t, started(startedThenExported)))
 	first.sendSpans(t, exportedTask(startedThenExported), unrelated(notCICD), exportedTask(exportedThenEvents))
 	first.sendLogs(t, logsOf(t, started(exportedThenEvents), ended(exportedThenEvents)))
@@ -219,7 +225,7 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 	first.sendLogs(t, logsOf(t, started(startedOnly), started(acrossRestart)))
 	first.stop()
 
-	second := startCollector(t, storageDir, sink)
+	second := startCollector(t, storageDir, "", sink)
 	second.sendSpans(t, exportedTask(acrossRestart), exportedTask(rebuiltThenExported))
 	// startedOnly had no exported span. Its events arrived last, so when it is
 	// emitted as abandoned, every span that wasn't ended would have been too.
@@ -234,4 +240,37 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 		notCICD:             {"unrelated"},
 		acrossRestart:       {"exported"},
 	}, received(sink))
+}
+
+// TestCollectorEmitsInProgressSpans checks in a real Collector that each event
+// of an open span sends a snapshot, and that the final span comes last.
+func TestCollectorEmitsInProgressSpans(t *testing.T) {
+	sink := new(consumertest.TracesSink)
+	before := time.Now()
+	col := startCollector(t, t.TempDir(), "emit_in_progress_spans: true", sink)
+	for i, event := range []lr{started(1), progress(1), ended(1)} {
+		col.sendLogs(t, logsOf(t, event))
+		require.Eventually(t, func() bool { return sink.SpanCount() == i+1 }, 10*time.Second, 10*time.Millisecond, event.name)
+	}
+	col.stop()
+	after := time.Now()
+
+	var ends []pcommon.Timestamp
+	var lastSeen []int64
+	for _, td := range sink.AllTraces() {
+		require.Equal(t, 1, td.SpanCount())
+		sp := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+		assert.Equal(t, testTraceID, sp.TraceID())
+		assert.Equal(t, pcommon.SpanID{1}, sp.SpanID())
+		ends = append(ends, sp.EndTimestamp())
+		if v, ok := sp.Attributes().Get(state.AttrLastSeen); ok {
+			assert.Zero(t, sp.EndTimestamp(), "only snapshots have a last-seen time")
+			lastSeen = append(lastSeen, v.Int())
+		}
+	}
+	assert.Equal(t, []pcommon.Timestamp{0, 0, 200}, ends)
+	require.Len(t, lastSeen, 2)
+	assert.GreaterOrEqual(t, lastSeen[0], before.UnixNano())
+	assert.Greater(t, lastSeen[1], lastSeen[0])
+	assert.LessOrEqual(t, lastSeen[1], after.UnixNano())
 }

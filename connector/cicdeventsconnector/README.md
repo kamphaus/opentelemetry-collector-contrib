@@ -153,6 +153,7 @@ the outages and export delays you expect, for events and spans.
 | `abandoned_timeout` | `30m` | Time since the last lifecycle event of any type (collector clock) before the span is emitted as abandoned. Must be > `ended_grace_period`. |
 | `startup_grace_period` | `5m` | Time after start during which no span is emitted as abandoned, so that events and exported spans queued upstream during an outage can still arrive. `0` disables it. |
 | `emitted_retention` | `1h` | How long to keep a tombstone for an emitted span, so that late events are dropped instead of starting a new span. |
+| `emit_in_progress_spans` | `false` | **Experimental.** Also emit snapshots of open spans, with their end time unset. Not suitable for every backend, see [In-progress spans (experimental)](#in-progress-spans-experimental). |
 
 The connector checks the deadlines once per second. Each event or exported span
 dropped because of a tombstone moves the tombstone's deadline to now +
@@ -309,6 +310,85 @@ For exported spans:
   succeeds, and forwarded if it fails.
 - If a rebuilt or abandoned span was accepted but its tombstone couldn't be
   written, the exported span is still forwarded, so both come out.
+
+## In-progress spans (experimental)
+
+With `emit_in_progress_spans: true`, the connector also emits snapshots of the
+open spans. A backend that replaces a span when it receives the same trace ID
+and span ID again then shows the span while it runs, and later the final span:
+the rebuilt, abandoned or exported one.
+
+This is an experiment with "partial spans", as discussed in
+[semantic-conventions#2133](https://github.com/open-telemetry/semantic-conventions/issues/2133#issuecomment-6931200336).
+No semantic convention defines them. The option, the content of the snapshots
+and the `cicd.span.last_seen` attribute may change or be removed in any release.
+
+### What a snapshot holds
+
+A snapshot is the span as its events describe it so far, with these differences
+from a final span:
+
+- The end time is unset (0). OTLP calls the end time "semantically required" and
+  expects it not to be before the start time, so a snapshot is outside of what
+  OTLP describes.
+- The status is `Unset`.
+- The `cicd.span.last_seen` attribute holds the collector time at which the
+  span's last event of any type arrived, heartbeats included, as an int in
+  nanoseconds since the UNIX epoch. The name is a placeholder. Final spans don't
+  have this attribute.
+
+### When snapshots are sent
+
+Once per second, the connector sends a snapshot of each open span that received
+an event since its last snapshot. A heartbeat or a repeated event counts too, so
+that the last-seen time stays current. With a heartbeat every 30s, this makes
+about 120 writes an hour for each open span. After a restart, every open span is
+sent once more. A span gets no snapshot after its `ended` event arrived or after
+it was declared abandoned.
+
+Final spans go first, in a separate call, and failed snapshots have their own
+retry backoff, so a rejected snapshot can't make a final span fail. A backend
+that is slow to accept a snapshot delays other final spans, but none is lost.
+
+### Backends and pipelines
+
+Only use the option with a backend that replaces spans. Two that are unsuitable,
+according to their source code (not tested):
+
+- Tempo 3.1.2 keeps the first copy of a span that it sees, so a snapshot can hide
+  the final span.
+- Jaeger shows every copy with most storage backends.
+
+Don't send the connector's output to a connector that computes metrics from
+spans, such as [`spanmetrics`](../spanmetricsconnector): it counts every snapshot
+as a span.
+
+The spans must reach the backend in the order in which the connector sends them.
+Otherwise a snapshot can replace the final span. Exporters send with several
+queue consumers by default, so set a single one:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: backend:4317
+    sending_queue: { num_consumers: 1 }
+```
+
+### Known limits
+
+In these cases, a snapshot replaces a span that was already final:
+
+- The collector crashes after it forwarded an exported span, but before it stored
+  the tombstone. After the restart, a snapshot replaces the finished span, and
+  later the abandoned span replaces the snapshot.
+- A `started` or `progress` event arrives after the tombstone of its span expired
+  (`emitted_retention`). The effect is the same.
+- The collector restarts after it sent an abandoned span, but before it stored
+  the tombstone. A snapshot replaces the abandoned span until the connector sends
+  it as abandoned again.
+
+The second, abandoned span is emitted in these cases without the option too. Only
+the snapshot before it is new.
 
 ## What a rebuilt span lacks
 
