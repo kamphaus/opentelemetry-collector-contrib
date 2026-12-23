@@ -1,0 +1,70 @@
+# The stack of the partial spans demo. It runs without the security plugin, so
+# every published port is bound to 127.0.0.1.
+name: partial-spans-demo
+
+services:
+  opensearch:
+    image: opensearchproject/opensearch:3.10.0
+    environment:
+      discovery.type: single-node
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      DISABLE_SECURITY_PLUGIN: "true"
+      # Otherwise OpenSearch refuses writes on a disk that is over 95% full.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    ports:
+      - 127.0.0.1:9200:9200
+    healthcheck:
+      test: curl -sf 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s'
+      interval: 5s
+      retries: 30
+
+  dashboards:
+    image: opensearchproject/opensearch-dashboards:3.10.0
+    environment:
+      DISABLE_SECURITY_DASHBOARDS_PLUGIN: "true"
+    configs:
+      - source: dashboards
+        target: /usr/share/opensearch-dashboards/config/opensearch_dashboards.yml
+    ports:
+      - 127.0.0.1:5601:5601
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  data-prepper:
+    image: opensearchproject/data-prepper:2.17.1
+    volumes:
+      - ./data-prepper/pipelines.yaml:/usr/share/data-prepper/pipelines/pipelines.yaml:ro
+    ports:
+      - 127.0.0.1:21890:21890
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  # Built from this repository with "make docker-otelcontribcol".
+  collector:
+    image: otelcontribcol
+    pull_policy: never
+    volumes:
+      - ./collector-passthrough.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - 127.0.0.1:4318:4318
+    depends_on:
+      - data-prepper
+
+configs:
+  dashboards:
+    content: |
+      server.host: 0.0.0.0
+      opensearch.hosts: ["http://opensearch:9200"]
+      workspace.enabled: true
+      explore.enabled: true
+      explore.discoverTraces.enabled: true
+
+volumes:
+  opensearch-data:

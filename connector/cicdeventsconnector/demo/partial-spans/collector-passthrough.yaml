@@ -1,0 +1,22 @@
+# Forwards spans unchanged. check_stack.py uses it to test Data Prepper and
+# OpenSearch with handmade spans, without the cicdevents connector.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlp_grpc:
+    endpoint: data-prepper:21890
+    tls:
+      insecure: true
+    # One consumer keeps the spans in order.
+    sending_queue:
+      num_consumers: 1
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp_grpc]

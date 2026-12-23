@@ -1,0 +1,49 @@
+# One worker per pipeline keeps the spans in order, so that a snapshot can't
+# replace the final span that followed it. A pipeline waits up to "delay" (in ms,
+# by default 3 s) to fill a batch.
+entry:
+  workers: 1
+  delay: 100
+  source:
+    otel_trace_source:
+      ssl: false
+      # Keeps attributes under "attributes", where Discover Traces reads them.
+      output_format: otel
+  sink:
+    - pipeline: { name: raw-traces }
+    - pipeline: { name: service-map }
+
+raw-traces:
+  workers: 1
+  delay: 100
+  source:
+    pipeline: { name: entry }
+  processor:
+    - otel_traces:
+        # Longer than any run. Once a trace's root has left this cache, its
+        # other spans are held back until the root is written again.
+        trace_group_cache_ttl: PT1H
+    # An unset end time is stored as 1970, which makes the duration negative.
+    - delete_entries:
+        with_keys: [durationInNanos]
+        delete_when: '/durationInNanos < 0'
+    - delete_entries:
+        with_keys: [traceGroupFields]
+        delete_when: '/traceGroupFields/durationInNanos < 0'
+  sink:
+    - opensearch:
+        hosts: ["http://opensearch:9200"]
+        index_type: trace-analytics-plain-raw
+        # Write after each batch. By default spans wait up to a minute.
+        flush_timeout: -1
+
+service-map:
+  workers: 1
+  source:
+    pipeline: { name: entry }
+  processor:
+    - service_map:
+  sink:
+    - opensearch:
+        hosts: ["http://opensearch:9200"]
+        index_type: trace-analytics-service-map
