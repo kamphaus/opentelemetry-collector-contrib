@@ -67,17 +67,18 @@ func assertSnapshotsEmitted(t *testing.T, c *testConn, want int64) {
 	metadatatest.AssertEqualConnectorCicdeventsSnapshotsEmitted(t, c.tt, []metricdata.DataPoint[int64]{dp(want)}, metricdatatest.IgnoreTimestamp())
 }
 
-// atInBackground is at in a goroutine. It returns once the sink got its first
-// call, which the caller must have put on hold. done is closed when the tick
+// atInBackground is at in a goroutine. It returns once the tick called the
+// sink, which the caller must have put on hold. done is closed when the tick
 // returns.
 func (c *testConn) atInBackground(t *testing.T, start time.Time, d time.Duration) (done <-chan struct{}) {
 	t.Helper()
+	calls := c.sink.callCount()
 	tickDone := make(chan struct{})
 	go func() {
 		defer close(tickDone)
 		c.at(t, start, d)
 	}()
-	require.Eventually(t, func() bool { return c.sink.callCount() == 1 }, 10*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return c.sink.callCount() == calls+1 }, 10*time.Second, time.Millisecond)
 	return tickDone
 }
 
@@ -254,32 +255,47 @@ func TestNoSnapshotAfterDeclaredAbandoned(t *testing.T) {
 	assertSnapshotsEmitted(t, c, 1)
 }
 
+// TestNoSnapshotAfterUnsavedAbandoned checks that a span whose abandoned span
+// was accepted or permanently rejected, but whose tombstone wasn't stored, gets
+// no snapshot.
 func TestNoSnapshotAfterUnsavedAbandoned(t *testing.T) {
-	st := newTestStorage()
-	c := newTestConnector(t, snapshotConfig(), st)
-	t0 := c.clock.Now()
-	c.consume(t, started(1))
-	c.at(t, t0, time.Second)
-	st.client.setBatchErr(errBatch)
-	c.at(t, t0, 30*time.Minute)
-	st.client.setBatchErr(nil)
-	require.Equal(t, 2, c.sink.SpanCount())
-	require.True(t, c.entries[spanKey(1)].Record.AbandonedAt.IsZero())
+	for name, sinkErr := range map[string]error{
+		"accepted": nil,
+		"rejected": consumererror.NewPermanent(errDownstream),
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := newTestStorage()
+			c := newTestConnector(t, snapshotConfig(), st)
+			t0 := c.clock.Now()
+			c.consume(t, started(1))
+			c.at(t, t0, time.Second)
+			st.client.setBatchErr(errBatch)
+			c.sink.failNext(sinkErr)
+			c.at(t, t0, 30*time.Minute)
+			st.client.setBatchErr(nil)
+			require.Equal(t, 2, c.sink.callCount())
+			require.True(t, c.entries[spanKey(1)].Record.AbandonedAt.IsZero())
 
-	c.consume(t, progress(1))
-	c.at(t, t0, 30*time.Minute+500*time.Millisecond)
-	c.at(t, t0, 40*time.Minute)
-	assert.Equal(t, 2, c.sink.callCount())
+			c.consume(t, progress(1))
+			c.at(t, t0, 30*time.Minute+500*time.Millisecond)
+			c.at(t, t0, 40*time.Minute)
+			assert.Equal(t, 2, c.sink.callCount())
 
-	// It ends like any other span.
-	c.consume(t, ended(1))
-	c.at(t, t0, 41*time.Minute)
-	spans := c.spans()
-	require.Len(t, spans, 3)
-	assertFinal(t, spans[1], ptrace.StatusCodeError)
-	assertFinal(t, spans[2], ptrace.StatusCodeOk)
-	assert.Empty(t, c.snapshots)
-	assertSnapshotsEmitted(t, c, 1)
+			// It ends like any other span.
+			c.consume(t, ended(1))
+			c.at(t, t0, 41*time.Minute)
+			spans := c.spans()
+			if sinkErr == nil {
+				require.Len(t, spans, 3)
+				assertFinal(t, spans[1], ptrace.StatusCodeError)
+			} else {
+				require.Len(t, spans, 2)
+			}
+			assertFinal(t, spans[len(spans)-1], ptrace.StatusCodeOk)
+			assert.Empty(t, c.snapshots)
+			assertSnapshotsEmitted(t, c, 1)
+		})
+	}
 }
 
 // TestSnapshotAfterUnsentAbandoned checks that a span whose abandoned span was
@@ -390,6 +406,30 @@ func TestSnapshotRetry(t *testing.T) {
 	assert.Empty(t, c.retries)
 	assert.Zero(t, c.snapshots[spanKey(1)].retry, "success resets the backoff")
 	assert.Equal(t, 2, c.logs.FilterLevelExact(zapcore.WarnLevel).FilterField(zap.Int("snapshots", 1)).Len())
+}
+
+// TestSlowSnapshotFailureBacksOff checks that the backoff counts from the
+// failure, so that a call that outlasts it, for example until a timeout, isn't
+// repeated on the next tick.
+func TestSlowSnapshotFailureBacksOff(t *testing.T) {
+	c := newTestConnector(t, snapshotConfig(), newTestStorage())
+	t0 := c.clock.Now()
+	c.consume(t, started(1))
+	c.sink.failNext(errDownstream)
+	release := c.sink.hold()
+	t.Cleanup(release)
+	tickDone := c.atInBackground(t, t0, 0)
+	c.clock.Set(t0.Add(10 * time.Second))
+	release()
+	<-tickDone
+
+	c.at(t, t0, 10*time.Second)
+	c.at(t, t0, 11*time.Second-time.Nanosecond)
+	assert.Equal(t, 1, c.sink.callCount())
+	c.at(t, t0, 11*time.Second)
+	assert.Equal(t, 2, c.sink.callCount())
+	require.Len(t, c.spans(), 1)
+	assertSnapshot(t, c.spans()[0], t0)
 }
 
 func TestSnapshotFailureDoesNotDelayFinal(t *testing.T) {
@@ -557,6 +597,44 @@ func TestExportedSpanWaitsForSnapshot(t *testing.T) {
 			c.at(t, t0, time.Minute)
 			assert.Equal(t, 2, c.sink.callCount())
 			assert.Empty(t, c.snapshots)
+		})
+	}
+}
+
+// TestLateSpanDuringSnapshot checks that nothing is remembered about a snapshot
+// whose record became a tombstone while it was in flight. That takes a late
+// exported span whose tombstone expires while its batch is forwarded, and an
+// event that then opens the span again.
+func TestLateSpanDuringSnapshot(t *testing.T) {
+	for name, sinkErr := range map[string]error{"accepted": nil, "failed": errDownstream} {
+		t.Run(name, func(t *testing.T) {
+			cfg := snapshotConfig()
+			c := newTestConnector(t, cfg, newTestStorage())
+			t0 := c.clock.Now()
+			c.consume(t, ended(1))
+			c.at(t, t0, cfg.EndedGracePeriod)
+			require.NotNil(t, c.entries[spanKey(1)].Tombstone)
+
+			releaseBatch := c.sink.hold()
+			t.Cleanup(releaseBatch)
+			forwarded := c.forwardInBackground(t, tracesOf(exportedTask(1), unrelated(2)))
+			expired := cfg.EndedGracePeriod + cfg.EmittedRetention
+			c.at(t, t0, expired)
+			require.NotContains(t, c.entries, spanKey(1))
+			c.consume(t, started(1))
+
+			releaseSnapshot := c.sink.hold()
+			t.Cleanup(releaseSnapshot)
+			tickDone := c.atInBackground(t, t0, expired+time.Second)
+			releaseBatch()
+			require.NoError(t, <-forwarded)
+			c.sink.failNext(sinkErr)
+			releaseSnapshot()
+			<-tickDone
+
+			require.NotNil(t, c.entries[spanKey(1)].Tombstone)
+			assert.Empty(t, c.snapshots)
+			assert.Equal(t, 3, c.sink.callCount())
 		})
 	}
 }

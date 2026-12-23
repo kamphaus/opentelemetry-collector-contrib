@@ -55,6 +55,9 @@ func (c *cicdConnector) emitSnapshots(ctx context.Context, now time.Time) {
 	}
 	n := len(b.lastSeen)
 	err := c.next.ConsumeTraces(ctx, b.td)
+	// The backoff counts from here, not from the start of the tick: a call that
+	// took longer than the backoff would otherwise be repeated at once.
+	returned := c.now()
 	failed := false
 	switch {
 	case err == nil:
@@ -69,12 +72,16 @@ func (c *cicdConnector) emitSnapshots(ctx context.Context, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.endEmission()
-	// The records are still there: only this goroutine and exported spans,
-	// which waited, replace a record with a tombstone.
 	for k, lastSeen := range b.lastSeen {
+		// A late exported span doesn't wait for the snapshot if the record was
+		// created after its batch arrived, because the tombstone had expired. It
+		// then replaces the record with a tombstone, which needs no state here.
+		if c.entries[k].Record == nil {
+			continue
+		}
 		s := c.snapshots[k]
 		if failed {
-			s.retry = s.retry.failedAt(now)
+			s.retry = s.retry.failedAt(returned)
 		} else {
 			s.sentLastSeen = lastSeen
 			s.retry = retryState{}
