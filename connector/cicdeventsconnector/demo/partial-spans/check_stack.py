@@ -102,14 +102,8 @@ def wait_for_stack(signal, config):
         time.sleep(1)
 
 
-def attribute(key, value):
-    if isinstance(value, int):
-        return {"key": key, "value": {"intValue": str(value)}}
-    return {"key": key, "value": {"stringValue": value}}
-
-
 def send(*spans):
-    resource = {"attributes": [attribute("service.name", "partial-spans-check")]}
+    resource = {"attributes": send_events.attributes({"service.name": "partial-spans-check"})}
     request(f"{COLLECTOR}/v1/traces", {
         "resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": list(spans)}]}]
     })
@@ -135,17 +129,14 @@ class Span:
         """The unfinished span: no end time, status unset."""
         return {
             **self.fixed,
-            "attributes": [
-                attribute(LAST_SEEN, last_seen),
-                attribute(ERROR_TYPE, "timeout"),
-            ],
+            "attributes": send_events.attributes({LAST_SEEN: last_seen, ERROR_TYPE: "timeout"}),
         }
 
     def final(self):
         return {
             **self.fixed,
             "endTimeUnixNano": str(time.time_ns()),
-            "attributes": [attribute(ERROR_TYPE, "abandoned")],
+            "attributes": send_events.attributes({ERROR_TYPE: "abandoned"}),
             "status": {"code": 2, "message": "no ended event within 1m0s"},
         }
 

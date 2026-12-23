@@ -5,9 +5,10 @@ This demo shows a CI/CD run in a trace view **while it is still running**.
 Normally, a span is exported when it ends. The span of a pipeline run that takes an
 hour is missing for that hour, and if its process is killed, it never arrives.
 "Partial spans" are one way to change that: the same span, with the same span ID,
-is written more than once, and each write replaces the one before. The SemConv
-SIG named them as an alternative to lifecycle events in
-[semantic-conventions#2133](https://github.com/open-telemetry/semantic-conventions/issues/2133#issuecomment-6931200336).
+is written more than once, and each write replaces the one before. They were
+mentioned as an alternative to lifecycle events in the SemConv SIG meeting of
+2026-11-16, see the
+[summary in semantic-conventions#2133](https://github.com/open-telemetry/semantic-conventions/issues/2133#issuecomment-6931200336).
 
 This demo combines the two:
 
@@ -80,11 +81,12 @@ status of `scan` is "OK".
 
 ![The same trace without the patch](screenshots/before-trace.png)
 
-The list of spans, without the patch and with it. See the "Duration" column:
+This is the traces list at the same moment, after 65 s, without the patch and with
+it. It has one row for each span. See the "Duration" column:
 
-![Span list without the patch: unfinished spans take "0 ns"](screenshots/before-list.png)
+![Traces list without the patch: unfinished spans take "0 ns"](screenshots/before-list.png)
 
-![Span list with the patch: unfinished spans are "In progress"](screenshots/after-list.png)
+![Traces list with the patch: unfinished spans are "In progress"](screenshots/after-list.png)
 
 ## Run it
 
@@ -164,6 +166,10 @@ pages don't update by themselves: reload them to see the current state.**
 The list only covers the last 15 minutes. If it is empty later, choose a longer
 time range at the top right.
 
+After the first story, run `setup_dashboards.py` once more. It only knows the
+attributes that spans had when it ran. For later ones, such as `error.type`, the
+traces list shows no type and offers no filter.
+
 To play the story again, as a new trace and without the checks:
 
 ```shell
@@ -221,16 +227,23 @@ it still declares the open spans abandoned a minute later.
 **Storage: configuration only.** OpenSearch replaces a document that has the same
 ID, and Data Prepper builds this ID from the trace ID and the span ID. The
 settings in [`data-prepper/pipelines.yaml`](data-prepper/pipelines.yaml) and
-[`collector.yaml`](collector.yaml) do three things:
+[`collector.yaml`](collector.yaml) have these effects:
 
 - They keep the spans in order, with one queue consumer in the Collector and one
   worker per Data Prepper pipeline. Otherwise a snapshot could replace the final
   span.
 - They remove the duration of unfinished spans. Data Prepper stores an unset end
-  time as 1970, which makes the duration negative. Without it, the average latency
-  only counts spans that ended.
+  time as 1970, which makes the duration negative. With no duration stored,
+  unfinished spans are left out of the average latency.
 - They make Data Prepper remember the root span of a trace for an hour
   (`trace_group_cache_ttl`), see [Limits](#limits).
+- They write spans at once (`flush_timeout: -1`). With the default, spans can wait
+  up to a minute. In our test, the first snapshots took 27 seconds to be stored.
+- They keep the attributes under the names that OTLP gives them, below `attributes`
+  (`output_format: otel`). The page looks for `error.type` and
+  `cicd.span.last_seen` there. According to Data Prepper's documentation, the
+  default format renames attributes, for example `http.method` to
+  `span.attributes.http@method`.
 
 **User interface: a patch.** [`discover-traces.patch`](discover-traces.patch)
 changes about 500 lines of the `explore` plugin and adds about 1000 lines of
@@ -239,7 +252,7 @@ decides about the state of a span, and all views use it:
 
 | State | Rule |
 |---|---|
-| In progress | The end time is 1970-01-01 or earlier |
+| In progress | There is a start time, and the end time is 1970-01-01 or earlier |
 | Abandoned | There is an end time, and `error.type` is `abandoned` |
 | Finished | Everything else |
 
@@ -251,14 +264,16 @@ and only reads "In progress".
 
 The patch also contains two small changes beyond partial spans:
 
-- The Timeline tab on the page of a single document crashed in 3.10.0.
+- The page of a single document has a Timeline tab too. In Dashboards as released,
+  it only shows the error `selectedSpanId is not defined`, for finished traces as
+  well. With the patch, it shows the timeline.
 - The time scale above the bars of an unfinished trace shows fewer numbers if
   there is little space, so that they don't overlap.
 
 ## Limits
 
-Some of these were seen in the demo. Those marked with (\*) were only read in the
-source code or documentation.
+We saw most of these in the demo. Those marked with (\*) we didn't try: they come
+from source code, documentation or reasoning.
 
 Limits of the setup:
 
@@ -272,11 +287,12 @@ Limits of the setup:
   after 24 hours or 50 GB. A final span in the new index doesn't replace its
   snapshot in the old one.
 - **No data streams** (\*). They don't allow a document to be replaced.
-- **One queue consumer** limits how much the Collector can send. The demo isn't
+- **One queue consumer** limits how much the Collector can send (\*). The demo isn't
   made for high volume, or for several Collectors.
 - **Classic service map only** (\*). The newer APM service map in Data Prepper counts
-  every snapshot as a request. In this demo, the classic map has nothing to
-  connect, because the story has a single service.
+  every snapshot as a request. The classic map had no connections to show: after a
+  run, its index held one entry for the service and nothing else. The reason is
+  probably that the story has a single service. We didn't open the map's page.
 - **Clocks:** "last seen" is the Collector's time, the start is the CI/CD system's,
   and "now" is the browser's. Here they all run on one machine.
 
@@ -285,8 +301,8 @@ Limits of the patched page:
 - An open page doesn't update. Reload it.
 - The "Raw span" tab shows the end time as stored, in 1970. So should the traces
   list, if you add the column `endTime` (\*).
-- Sorting the span list by duration or end time, ascending, puts unfinished spans
-  first.
+- Sorting the span list by duration, ascending, puts unfinished spans first. Sorting
+  by end time should do the same (\*).
 - The trace map adds up the durations of ended spans only.
 - The average latency chart draws 0 where no span has ended yet.
 - If you zoom into the timeline, a finished bar that starts before the visible part
