@@ -38,8 +38,7 @@ import (
 
 // collectorConfig has the pipelines of the README's example with both inputs,
 // with timeouts short enough for a test. Its parameters are the storage
-// directory, the OTLP/HTTP endpoint, and another setting of the connector or
-// an empty string.
+// directory and the OTLP/HTTP endpoint.
 const collectorConfig = `
 extensions:
   file_storage/cicd:
@@ -55,7 +54,6 @@ connectors:
     ended_grace_period: 0s
     abandoned_timeout: 3s
     startup_grace_period: 1s
-    %s
 exporters:
   sink: {}
 service:
@@ -75,11 +73,16 @@ type runningCollector struct {
 	stop     func()
 }
 
-// startCollector starts a Collector that exports to sink. setting is added to
-// the connector's configuration unless it is empty.
-func startCollector(t *testing.T, storageDir, setting string, sink *consumertest.TracesSink) *runningCollector {
+// startCollector starts a Collector that exports to sink. Each of settings,
+// such as "abandoned_timeout: 1m", adds to the connector's configuration or
+// overrides it.
+func startCollector(t *testing.T, storageDir string, sink *consumertest.TracesSink, settings ...string) *runningCollector {
 	t.Helper()
 	endpoint := testutil.GetAvailableLocalAddress(t)
+	uris := []string{"yaml:" + fmt.Sprintf(collectorConfig, storageDir, endpoint)}
+	for _, setting := range settings {
+		uris = append(uris, "yaml:connectors::cicdevents::"+setting)
+	}
 	sinkFactory := exporter.NewFactory(component.MustNewType("sink"),
 		func() component.Config { return &struct{}{} },
 		exporter.WithTraces(func(context.Context, exporter.Settings, component.Config) (exporter.Traces, error) {
@@ -107,7 +110,7 @@ func startCollector(t *testing.T, storageDir, setting string, sink *consumertest
 			return f, err
 		},
 		ConfigProviderSettings: otelcol.ConfigProviderSettings{ResolverSettings: confmap.ResolverSettings{
-			URIs:              []string{"yaml:" + fmt.Sprintf(collectorConfig, storageDir, endpoint, setting)},
+			URIs:              uris,
 			ProviderFactories: []confmap.ProviderFactory{yamlprovider.NewFactory()},
 		}},
 		LoggingOptions:          []zap.Option{zap.WithCaller(false)},
@@ -215,7 +218,7 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 	storageDir := t.TempDir()
 	sink := new(consumertest.TracesSink)
 
-	first := startCollector(t, storageDir, "", sink)
+	first := startCollector(t, storageDir, sink)
 	first.sendLogs(t, logsOf(t, started(startedThenExported)))
 	first.sendSpans(t, exportedTask(startedThenExported), unrelated(notCICD), exportedTask(exportedThenEvents))
 	first.sendLogs(t, logsOf(t, started(exportedThenEvents), ended(exportedThenEvents)))
@@ -225,7 +228,7 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 	first.sendLogs(t, logsOf(t, started(startedOnly), started(acrossRestart)))
 	first.stop()
 
-	second := startCollector(t, storageDir, "", sink)
+	second := startCollector(t, storageDir, sink)
 	second.sendSpans(t, exportedTask(acrossRestart), exportedTask(rebuiltThenExported))
 	// startedOnly had no exported span. Its events arrived last, so when it is
 	// emitted as abandoned, every span that wasn't ended would have been too.
@@ -247,7 +250,8 @@ func TestCollectorWithLogsAndTraces(t *testing.T) {
 func TestCollectorEmitsInProgressSpans(t *testing.T) {
 	sink := new(consumertest.TracesSink)
 	before := time.Now()
-	col := startCollector(t, t.TempDir(), "emit_in_progress_spans: true", sink)
+	// On a slow machine, the span must not be abandoned between two events.
+	col := startCollector(t, t.TempDir(), sink, "emit_in_progress_spans: true", "abandoned_timeout: 1m")
 	for i, event := range []lr{started(1), progress(1), ended(1)} {
 		col.sendLogs(t, logsOf(t, event))
 		require.Eventually(t, func() bool { return sink.SpanCount() == i+1 }, 10*time.Second, 10*time.Millisecond, event.name)

@@ -305,9 +305,12 @@ For exported spans:
   keeps the tombstones in memory and retries the write every second and on
   shutdown. Only if the collector crashes before a write succeeds, a span can be
   emitted a second time, as abandoned or rebuilt.
-- While the connector is sending a span itself, a batch with the exported span of
-  it waits for the outcome. The exported span is dropped as `late` if that send
-  succeeds, and forwarded if it fails.
+- While the connector is sending the rebuilt or abandoned span, a batch with the
+  exported span of it waits for the outcome. The exported span is dropped as
+  `late` if that send succeeds, and forwarded if it fails. The batch also waits
+  while the connector is sending a
+  [snapshot](#in-progress-spans-experimental) of the span. The exported span is
+  then forwarded, whether or not the snapshot was accepted.
 - If a rebuilt or abandoned span was accepted but its tombstone couldn't be
   written, the exported span is still forwarded, so both come out.
 
@@ -376,7 +379,7 @@ exporters:
 
 ### Known limits
 
-In these cases, a snapshot replaces a span that was already final:
+A snapshot can replace a span that was already final, for example in these cases:
 
 - The collector crashes after it forwarded an exported span, but before it stored
   the tombstone. After the restart, a snapshot replaces the finished span, and
@@ -386,9 +389,15 @@ In these cases, a snapshot replaces a span that was already final:
 - The collector restarts after it sent an abandoned span, but before it stored
   the tombstone. A snapshot replaces the abandoned span until the connector sends
   it as abandoned again.
+- An exported span reaches another instance than the events (see
+  [Several collector instances](#several-collector-instances)). The instance with
+  the events doesn't know that the span ended.
+- An exported span isn't recognized as a CI/CD span (see
+  [Exported spans](#exported-spans)), and its events arrive after it. They open
+  the span again.
 
-The second, abandoned span is emitted in these cases without the option too. Only
-the snapshot before it is new.
+The second final span, abandoned or rebuilt, is emitted in these cases without the
+option too. Only the snapshot before it is new.
 
 ## What a rebuilt span lacks
 
