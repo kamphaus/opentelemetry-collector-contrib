@@ -12,8 +12,6 @@ services:
       # Otherwise OpenSearch refuses writes on a disk that is over 95% full.
       cluster.routing.allocation.disk.threshold_enabled: "false"
       OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
-    ulimits:
-      memlock: { soft: -1, hard: -1 }
     volumes:
       - opensearch-data:/usr/share/opensearch/data
     ports:
@@ -50,8 +48,14 @@ services:
   collector:
     image: otelcontribcol
     pull_policy: never
+    # The image runs as user 10001 and has no directory that this user could own,
+    # so Docker creates the volume below for root. Root can write to it.
+    user: "0"
     volumes:
-      - ./collector-passthrough.yaml:/etc/otel/config.yaml:ro
+      # For check_stack.py without --story, set
+      # COLLECTOR_CONFIG=collector-passthrough.yaml.
+      - ./${COLLECTOR_CONFIG:-collector.yaml}:/etc/otel/config.yaml:ro
+      - collector-data:/var/lib/otelcol
     ports:
       - 127.0.0.1:4318:4318
     depends_on:
@@ -68,3 +72,4 @@ configs:
 
 volumes:
   opensearch-data:
+  collector-data:

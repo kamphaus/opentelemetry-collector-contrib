@@ -1,0 +1,42 @@
+# Rebuilds the spans of CI/CD runs from the lifecycle events that
+# send_events.py sends, and shows the spans while they run.
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+connectors:
+  cicdevents:
+    storage: file_storage
+    # Experimental.
+    emit_in_progress_spans: true
+    # Much shorter than in production, so that the whole story fits in about two
+    # minutes. The producer sends a heartbeat every 10 s.
+    ended_grace_period: 2s
+    abandoned_timeout: 60s
+    startup_grace_period: 0s
+
+exporters:
+  otlp_grpc:
+    endpoint: data-prepper:21890
+    tls:
+      insecure: true
+    # One consumer keeps the spans in order. Otherwise a snapshot could replace
+    # the final span.
+    sending_queue:
+      num_consumers: 1
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [cicdevents]
+    traces:
+      receivers: [cicdevents]
+      exporters: [otlp_grpc]
