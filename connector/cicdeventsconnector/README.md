@@ -349,9 +349,15 @@ about 120 writes an hour for each open span. After a restart, every open span is
 sent once more. A span gets no snapshot after its `ended` event arrived or after
 it was declared abandoned.
 
+All snapshots that are due go out in one call, so after a restart it holds every
+open span. If the backend permanently rejects that call, for example because it is
+too large, each of these spans gets no snapshot until its next event.
+
 Final spans go first, in a separate call, and failed snapshots have their own
 retry backoff, so a rejected snapshot can't make a final span fail. A backend
-that is slow to accept a snapshot delays other final spans, but none is lost.
+that is slow to accept a snapshot delays other final spans, but the connector
+loses none. The exporter behind it can, see
+[Backends and pipelines](#backends-and-pipelines).
 
 ### Backends and pipelines
 
@@ -368,13 +374,40 @@ as a span.
 
 The spans must reach the backend in the order in which the connector sends them.
 Otherwise a snapshot can replace the final span. Exporters send with several
-queue consumers by default, so set a single one:
+queue consumers by default, which doesn't keep the order. Use one of these setups
+instead:
+
+| | No queue (safer) | Queue with one consumer |
+| --- | --- | --- |
+| Who retries | The connector | The exporter |
+| Sent after an outage of the backend | The latest state of each span | Every queued snapshot, one by one |
+| Collector restarts during an outage | The final span still comes last | A snapshot can replace the final span |
+| Price | A slow backend holds up all spans of the connector. If an exported span can't be forwarded, its sender gets the error and has to retry. | A finished span can stay in progress, see [Known limits](#known-limits). |
+
+We tested the two rows about outages, with an outage of less than a minute. The
+others come from the code.
+
+**No queue.** Turn off the exporter's retry too. Otherwise one failing call holds
+up all other spans for up to `max_elapsed_time`, 5 minutes by default.
 
 ```yaml
 exporters:
   otlp:
     endpoint: backend:4317
-    sending_queue: { num_consumers: 1 }
+    sending_queue: { enabled: false }
+    retry_on_failure: { enabled: false }
+```
+
+**Queue with one consumer.** The queue accepts every span at once, so for the
+connector it is delivered. Store the queue, and let the exporter retry without a
+time limit, so that an outage alone loses nothing:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: backend:4317
+    sending_queue: { num_consumers: 1, storage: file_storage/cicd }
+    retry_on_failure: { max_elapsed_time: 0 }
 ```
 
 ### Known limits
@@ -398,6 +431,22 @@ A snapshot can replace a span that was already final, for example in these cases
 
 The second final span, abandoned or rebuilt, is emitted in these cases without the
 option too. Only the snapshot before it is new.
+
+A finished span can also **stay in progress in the backend forever**, if its final
+span is lost or overtaken after the connector handed it over. Without the option,
+a lost span would be missing instead. Neither the connector nor the patched
+Dashboards of the [demo](demo/partial-spans/README.md) corrects this. It happens
+when:
+
+- the exporter has a queue and gives up on the final span, by default after 5
+  minutes of retries (tested with a shorter limit);
+- the collector stops during an outage while the final span is in a queue in
+  memory (not tested);
+- the collector restarts during an outage and the queue is stored. The exporter
+  then puts the request that it was sending behind the others. If that is a
+  snapshot, it arrives after the final span (tested);
+- the backend permanently rejects the final span, with or without a queue (not
+  tested).
 
 ## What a rebuilt span lacks
 

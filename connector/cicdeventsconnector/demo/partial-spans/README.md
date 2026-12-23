@@ -234,7 +234,8 @@ settings in [`data-prepper/pipelines.yaml`](data-prepper/pipelines.yaml) and
   span.
 - They remove the duration of unfinished spans. Data Prepper stores an unset end
   time as 1970, which makes the duration negative. With no duration stored,
-  unfinished spans are left out of the average latency.
+  unfinished spans are left out of the average latency. A finished span whose start
+  is after its end should lose its duration too (not tried).
 - They make Data Prepper remember the root span of a trace for an hour
   (`trace_group_cache_ttl`), see [Limits](#limits).
 - They write spans at once (`flush_timeout: -1`). With the default, spans can wait
@@ -287,14 +288,18 @@ Limits of the setup:
   after 24 hours or 50 GB. A final span in the new index doesn't replace its
   snapshot in the old one.
 - **No data streams** (\*). They don't allow a document to be replaced.
+- **An outage of Data Prepper can leave a finished span "In progress" forever**
+  (\*), if it lasts more than 5 minutes or the Collector stops during it. The
+  Collector then loses the final span. The connector's README describes
+  [a safer setup](../../README.md#backends-and-pipelines).
 - **One queue consumer** limits how much the Collector can send (\*). The demo isn't
   made for high volume, or for several Collectors.
 - **Classic service map only** (\*). The newer APM service map in Data Prepper counts
   every snapshot as a request. The classic map had no connections to show: after a
   run, its index held one entry for the service and nothing else. The reason is
   probably that the story has a single service. We didn't open the map's page.
-- **Clocks:** "last seen" is the Collector's time, the start is the CI/CD system's,
-  and "now" is the browser's. Here they all run on one machine.
+- **Clocks** (\*): "last seen" is the Collector's time, the start is the CI/CD
+  system's, and "now" is the browser's. Here they all run on one machine.
 
 Limits of the patched page:
 

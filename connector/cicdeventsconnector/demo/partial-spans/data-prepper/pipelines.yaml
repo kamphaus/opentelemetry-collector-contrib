@@ -24,6 +24,7 @@ raw-traces:
         # other spans are held back until the root is written again.
         trace_group_cache_ttl: PT1H
     # An unset end time is stored as 1970, which makes the duration negative.
+    # This also removes the duration of a finished span that starts after its end.
     - delete_entries:
         with_keys: [durationInNanos]
         delete_when: '/durationInNanos < 0'
