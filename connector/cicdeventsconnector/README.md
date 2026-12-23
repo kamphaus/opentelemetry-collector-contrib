@@ -351,7 +351,9 @@ it was declared abandoned.
 
 All snapshots that are due go out in one call, so after a restart it holds every
 open span. If the backend permanently rejects that call, for example because it is
-too large, each of these spans gets no snapshot until its next event.
+too large, each of these spans gets no snapshot until its next event. The final
+spans that are due share a call too. If that one is permanently rejected, all of
+them are dropped.
 
 Final spans go first, in a separate call, and failed snapshots have their own
 retry backoff, so a rejected snapshot can't make a final span fail. A backend
@@ -374,21 +376,35 @@ as a span.
 
 The spans must reach the backend in the order in which the connector sends them.
 Otherwise a snapshot can replace the final span. Exporters send with several
-queue consumers by default, which doesn't keep the order. Use one of these setups
-instead:
+queue consumers by default, which doesn't keep the order.
 
-| | No queue (safer) | Queue with one consumer |
+Put nothing between the connector and the exporter that accepts spans before they
+are delivered, such as the `batch` processor. It drops them if the export fails,
+and the connector, which considers them delivered, doesn't send them again.
+
+Use one of these setups for the exporter:
+
+| | No queue | Queue with one consumer |
 | --- | --- | --- |
 | Who retries | The connector | The exporter |
 | Sent after an outage of the backend | The latest state of each span | Every queued snapshot, one by one |
 | Collector restarts during an outage | The final span still comes last | A snapshot can replace the final span |
-| Price | A slow backend holds up all spans of the connector. If an exported span can't be forwarded, its sender gets the error and has to retry. | A finished span can stay in progress, see [Known limits](#known-limits). |
+| Exported spans during an outage | Their sender gets the error. If it gives up before the outage ends, they are lost. | They wait in the queue |
 
-We tested the two rows about outages, with an outage of less than a minute. The
-others come from the code.
+Prefer no queue if you don't use exported spans. With exported spans, prefer the
+queue if you expect long outages of the backend, but no restart of the collector
+during them.
+
+We tested the rows about the outage and the restart with one span that got an
+`ended` event, and an outage of less than a minute. The rest, exported spans
+included, comes from the code.
 
 **No queue.** Turn off the exporter's retry too. Otherwise one failing call holds
-up all other spans for up to `max_elapsed_time`, 5 minutes by default.
+up the other rebuilt spans, abandoned spans and snapshots for up to
+`max_elapsed_time`, 5 minutes by default. After each failed call, the exporter's
+log suggests to enable both settings: ignore that here. Other pipelines that use
+the same exporter lose their queue and retry too, so give the connector's output
+an exporter of its own.
 
 ```yaml
 exporters:
@@ -445,6 +461,8 @@ when:
 - the collector restarts during an outage and the queue is stored. The exporter
   then puts the request that it was sending behind the others. If that is a
   snapshot, it arrives after the final span (tested);
+- a processor such as `batch` accepted the final span, but its export failed (not
+  tested);
 - the backend permanently rejects the final span, with or without a queue (not
   tested).
 
