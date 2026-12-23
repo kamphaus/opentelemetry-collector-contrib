@@ -27,21 +27,23 @@ func TestLoadConfig(t *testing.T) {
 		{
 			id: component.NewID(metadata.Type),
 			expected: &Config{
-				Storage:            component.MustNewID("file_storage"),
-				EndedGracePeriod:   15 * time.Second,
-				AbandonedTimeout:   30 * time.Minute,
-				StartupGracePeriod: 5 * time.Minute,
-				EmittedRetention:   time.Hour,
+				Storage:             component.MustNewID("file_storage"),
+				EndedGracePeriod:    15 * time.Second,
+				AbandonedTimeout:    30 * time.Minute,
+				StartupGracePeriod:  5 * time.Minute,
+				EmittedRetention:    time.Hour,
+				EmitInProgressSpans: false,
 			},
 		},
 		{
 			id: component.NewIDWithName(metadata.Type, "custom"),
 			expected: &Config{
-				Storage:            component.MustNewID("file_storage"),
-				EndedGracePeriod:   time.Second,
-				AbandonedTimeout:   10 * time.Minute,
-				StartupGracePeriod: 2 * time.Minute,
-				EmittedRetention:   2 * time.Hour,
+				Storage:             component.MustNewID("file_storage"),
+				EndedGracePeriod:    time.Second,
+				AbandonedTimeout:    10 * time.Minute,
+				StartupGracePeriod:  2 * time.Minute,
+				EmittedRetention:    2 * time.Hour,
+				EmitInProgressSpans: true,
 			},
 		},
 	}

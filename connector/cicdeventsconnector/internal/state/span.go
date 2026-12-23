@@ -26,6 +26,10 @@ const (
 	errorTypeAbandoned = "abandoned"
 )
 
+// AttrLastSeen is the attribute of a snapshot holding the collector time of the
+// span's last event, in nanoseconds since the UNIX epoch.
+const AttrLastSeen = "cicd.span.last_seen"
+
 // BuildSpan returns a new ResourceSpans holding the span r describes, without
 // modifying r. startFallback is true when no event gave the start time and
 // the earliest event timestamp was used instead. inconsistencies holds
@@ -35,9 +39,48 @@ const (
 // A record without an ended event is built as abandoned: the caller must have
 // set AbandonedAt. If it didn't, the span is still built, with end time 0.
 func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSpans, startFallback bool, inconsistencies []string) {
+	rs, s, startFallback := r.buildCommon()
+
+	if !r.HasEnded() {
+		if r.AbandonedAt.IsZero() {
+			s.SetEndTimestamp(0)
+		} else {
+			s.SetEndTimestamp(pcommon.NewTimestampFromTime(r.AbandonedAt))
+		}
+		s.Status().SetCode(ptrace.StatusCodeError)
+		s.Status().SetMessage("no ended event within " + abandonedTimeout.String())
+		// The result isn't known, so it is kept if an event carried it and
+		// never added.
+		if _, ok := s.Attributes().Get(attrErrorType); !ok {
+			s.Attributes().PutStr(attrErrorType, errorTypeAbandoned)
+		}
+	}
+
+	if s.StartTimestamp() > s.EndTimestamp() {
+		inconsistencies = []string{FieldStartTime}
+	}
+	return rs, startFallback, inconsistencies
+}
+
+// BuildSnapshot returns a new ResourceSpans holding a span that hasn't ended as
+// it is known so far, without modifying r. Its end time is 0, its status is
+// Unset, and AttrLastSeen holds LastSeen. The start time and name fallbacks are
+// those of BuildSpan.
+func (r *Record) BuildSnapshot() ptrace.ResourceSpans {
+	rs, s, _ := r.buildCommon()
+	s.SetEndTimestamp(0)
+	s.Status().SetCode(ptrace.StatusCodeUnset)
+	s.Status().SetMessage("")
+	s.Attributes().PutInt(AttrLastSeen, r.LastSeen.UnixNano())
+	return rs
+}
+
+// buildCommon returns a copy of the draft with what BuildSpan and BuildSnapshot
+// share: the span's flags, parent, start time and name. s is the span in rs.
+func (r *Record) buildCommon() (rs ptrace.ResourceSpans, s ptrace.Span, startFallback bool) {
 	rs = ptrace.NewResourceSpans()
 	r.Draft.ResourceSpans().At(0).CopyTo(rs)
-	s := rs.ScopeSpans().At(0).Spans().At(0)
+	s = rs.ScopeSpans().At(0).Spans().At(0)
 
 	flags := s.Flags() & spanFlagsTraceMask
 	if r.Origin != lifecycle.OriginUnknown {
@@ -60,24 +103,5 @@ func (r *Record) BuildSpan(abandonedTimeout time.Duration) (rs ptrace.ResourceSp
 	if !r.HasName() {
 		s.SetName(lifecycle.TypeOfKind(s.Kind()).String())
 	}
-
-	if !r.HasEnded() {
-		if r.AbandonedAt.IsZero() {
-			s.SetEndTimestamp(0)
-		} else {
-			s.SetEndTimestamp(pcommon.NewTimestampFromTime(r.AbandonedAt))
-		}
-		s.Status().SetCode(ptrace.StatusCodeError)
-		s.Status().SetMessage("no ended event within " + abandonedTimeout.String())
-		// The result isn't known, so it is kept if an event carried it and
-		// never added.
-		if _, ok := s.Attributes().Get(attrErrorType); !ok {
-			s.Attributes().PutStr(attrErrorType, errorTypeAbandoned)
-		}
-	}
-
-	if s.StartTimestamp() > s.EndTimestamp() {
-		inconsistencies = []string{FieldStartTime}
-	}
-	return rs, startFallback, inconsistencies
+	return rs, s, startFallback
 }

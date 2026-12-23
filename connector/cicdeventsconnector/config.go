@@ -23,6 +23,8 @@ type Config struct {
 	StartupGracePeriod time.Duration `mapstructure:"startup_grace_period"`
 	// EmittedRetention is how long to remember emitted spans to deduplicate late events.
 	EmittedRetention time.Duration `mapstructure:"emitted_retention"`
+	// EmitInProgressSpans is experimental: it emits a snapshot of each open span, with its end time unset, and may change or be removed.
+	EmitInProgressSpans bool `mapstructure:"emit_in_progress_spans"`
 
 	_ struct{} // Prevent unkeyed literal initialization
 }

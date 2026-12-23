@@ -5,6 +5,9 @@ properties:
     description: AbandonedTimeout is how long a span may stay open without an ended event before it is emitted as abandoned.
     type: string
     format: duration
+  emit_in_progress_spans:
+    description: 'EmitInProgressSpans is experimental: it emits a snapshot of each open span, with its end time unset, and may change or be removed.'
+    type: boolean
   emitted_retention:
     description: EmittedRetention is how long to remember emitted spans to deduplicate late events.
     type: string

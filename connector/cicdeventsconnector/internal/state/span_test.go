@@ -209,3 +209,86 @@ func TestBuildSpanNameFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSnapshot(t *testing.T) {
+	r, _ := merge(t, restartSeq[:3], 1)
+	r.Origin = lifecycle.OriginRemote
+	span(r).TraceState().FromRaw("k=v")
+	span(r).Status().SetCode(ptrace.StatusCodeError)
+	span(r).Status().SetMessage("stale")
+	span(r).SetEndTimestamp(t9)
+	before := r.Clone()
+
+	ended := r.Clone()
+	ended.AbandonedAt = testNow
+	built, _, _ := ended.BuildSpan(time.Minute)
+	want := builtSpan(built)
+
+	rs := r.BuildSnapshot()
+	require.Equal(t, 1, rs.ScopeSpans().Len())
+	require.Equal(t, 1, rs.ScopeSpans().At(0).Spans().Len())
+	s := builtSpan(rs)
+	assert.Equal(t, pcommon.Timestamp(0), s.EndTimestamp())
+	assert.Equal(t, ptrace.StatusCodeUnset, s.Status().Code())
+	assert.Empty(t, s.Status().Message())
+	_, ok := s.Attributes().Get("error.type")
+	assert.False(t, ok)
+	lastSeen, ok := s.Attributes().Get(AttrLastSeen)
+	require.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeInt, lastSeen.Type())
+	assert.Equal(t, r.LastSeen.UnixNano(), lastSeen.Int())
+
+	assert.Equal(t, want.Name(), s.Name())
+	assert.Equal(t, want.Kind(), s.Kind())
+	assert.Equal(t, want.TraceID(), s.TraceID())
+	assert.Equal(t, want.SpanID(), s.SpanID())
+	assert.Equal(t, want.TraceState().AsRaw(), s.TraceState().AsRaw())
+	assert.Equal(t, want.StartTimestamp(), s.StartTimestamp())
+	assert.Equal(t, want.ParentSpanID(), s.ParentSpanID())
+	assert.Equal(t, want.Flags(), s.Flags())
+	attrs := s.Attributes().AsRaw()
+	delete(attrs, AttrLastSeen)
+	wantAttrs := want.Attributes().AsRaw()
+	delete(wantAttrs, "error.type")
+	assert.Equal(t, wantAttrs, attrs)
+	assert.Equal(t, built.Resource().Attributes().AsRaw(), rs.Resource().Attributes().AsRaw())
+
+	// The record is not mutated, and the output does not alias it.
+	s.SetName("changed")
+	rs.Resource().Attributes().PutStr("x", "y")
+	require.NoError(t, ptracetest.CompareTraces(before.Draft, r.Draft))
+	assert.Equal(t, before, r)
+}
+
+func TestBuildSnapshotKeepsErrorType(t *testing.T) {
+	r, _ := merge(t, []in{
+		{name: lifecycle.EventPipelineRunStarted, ts: t0},
+		{name: lifecycle.EventPipelineRunProgress, ts: t1, attrs: map[string]any{"error.type": "timeout"}},
+	}, 1)
+	v, ok := builtSpan(r.BuildSnapshot()).Attributes().Get("error.type")
+	require.True(t, ok)
+	assert.Equal(t, "timeout", v.Str())
+}
+
+func TestBuildSnapshotFallbacks(t *testing.T) {
+	r, _ := merge(t, []in{{name: lifecycle.EventTaskProgress, ts: t2}, {name: lifecycle.EventTaskProgress, ts: t1}}, 1)
+	require.False(t, r.StartKnown)
+	s := builtSpan(r.BuildSnapshot())
+	assert.Equal(t, t1, s.StartTimestamp())
+	assert.Equal(t, "cicd.pipeline.task", s.Name())
+	assert.Equal(t, pcommon.Timestamp(0), span(r).StartTimestamp())
+	assert.Empty(t, span(r).Name())
+}
+
+func TestBuildSpanHasNoLastSeen(t *testing.T) {
+	ended, _ := merge(t, restartSeq, 1)
+	abandoned, _ := merge(t, restartSeq[:1], 1)
+	abandoned.AbandonedAt = testNow
+	for name, r := range map[string]*Record{"ended": ended, "abandoned": abandoned} {
+		t.Run(name, func(t *testing.T) {
+			rs, _, _ := r.BuildSpan(time.Minute)
+			_, ok := builtSpan(rs).Attributes().Get(AttrLastSeen)
+			assert.False(t, ok)
+		})
+	}
+}

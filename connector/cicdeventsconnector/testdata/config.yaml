@@ -6,3 +6,4 @@ cicdevents/custom:
   abandoned_timeout: 10m
   startup_grace_period: 2m
   emitted_retention: 2h
+  emit_in_progress_spans: true
