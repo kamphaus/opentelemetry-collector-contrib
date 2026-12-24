@@ -35,53 +35,61 @@ send_events.py ──events──> Collector ──spans──> Data Prepper ─
 
 ## What it shows
 
-The story is one run, `deploy-prod`, with three tasks. It takes 130 seconds.
+The story is one run, `deploy-prod`, with four tasks. It takes 130 seconds.
 
 | Time | What happens |
 |---|---|
 | 0 s | `deploy-prod` and `build` start. From here on, every running span sends a heartbeat every 10 s, except `scan`. |
 | 10 s | `scan` starts, and is never heard of again. |
 | 20 s | `test` starts. |
+| 30 s | `lint` starts. |
 | 40 s | `build` ends. |
+| 50 s | `lint` ends with an error. It is allowed to fail, so the run goes on. |
 | 60 s | `test` reports a changed attribute. |
 | 70 s | `scan` was silent for 60 s: the connector declares it abandoned. |
 | 110 s | `test` ends. |
-| 130 s | `deploy-prod` ends. |
+| 130 s | `deploy-prod` ends, with the status OK. |
 
 The pictures are from one run, and show the same trace after a reload of the page.
 
-**After 39 s, everything is in progress.** A bar is solid up to the time the
+**After 33 s, everything is in progress.** A bar is solid up to the time the
 connector last heard from the span, and striped from there to now. `scan` only
-ever sent its `started` event, so its bar is striped from the start.
+ever sent its `started` event, so its bar is striped from the start. So is the bar
+of `lint`, but only because it started 3 s ago.
 
-![Timeline with four bars that all read "In progress"](screenshots/after-1-in-progress.png)
+![Timeline with five bars that all read "In progress"](screenshots/after-1-in-progress.png)
 
-**After 65 s, `scan` stands out.** `build` is finished, and looks like any
-finished span. The others were heard from seconds ago, but `scan` was not.
-Nothing has decided yet that something is wrong with it.
+**After 61 s, `scan` stands out.** `build` and `lint` are finished, and
+look like any finished span: `lint` ended with an error, so its bar has red edges
+and there is a warning sign next to its name. The others were heard from seconds
+ago, but `scan` was not. Nothing has decided yet that something is wrong with it.
 
 ![Timeline in which "scan" was last seen much longer ago than the others](screenshots/after-2-silent.png)
 
-**After 99 s, `scan` is abandoned.** The connector gave up on it and sent a final
-span with an error status and `error.type` = `abandoned`. The run goes on.
+**After 91 s, `scan` is abandoned.** The connector gave up on it and sent a final
+span with an error status and `error.type` = `abandoned`. `lint` has an error
+status too, but it reported its end itself, with its own `error.type`. So it shows
+its duration, and not "Abandoned". The run goes on.
 
 ![Timeline with "scan" in red, labelled "Abandoned"](screenshots/after-3-abandoned.png)
 
 **At the end, it is an ordinary trace.** Nothing of the snapshots is left: there
-is one document for each of the four spans, with its final content.
+is one document for each of the five spans, with its final content. The run is OK,
+although two of its tasks are not: the CI/CD system decides about the status of
+the run, and the connector doesn't derive it from the tasks.
 
 ![Timeline of the finished trace](screenshots/after-4-finished.png)
 
 ### Before and after the patch
 
-This is the same trace in Dashboards as released, also after 65 s. The data is
+This is the same trace in Dashboards as released, also after 61 s. The data is
 the same, but the page doesn't expect a span without an end: the unfinished spans
-are slivers of "0.00ms", the whole run seems to take as long as `build`, and the
+are slivers of "0.00ms", the whole run seems to be over since `lint` ended, and the
 status of `scan` is "OK".
 
 ![The same trace without the patch](screenshots/before-trace.png)
 
-This is the traces list at the same moment, after 65 s, without the patch and with
+This is the traces list at the same moment, after 61 s, without the patch and with
 it. It has one row for each span. See the "Duration" column:
 
 ![Traces list without the patch: unfinished spans take "0 ns"](screenshots/before-list.png)
@@ -149,7 +157,7 @@ In one terminal:
 python3 check_stack.py --story
 ```
 
-It waits until everything has started and plays the story. After 30, 55, 90 and
+It waits until everything has started and plays the story. After 35, 57, 90 and
 140 seconds it checks the documents in OpenSearch, and stops at the first one
 that isn't as expected. At the end it prints `all checks passed`.
 

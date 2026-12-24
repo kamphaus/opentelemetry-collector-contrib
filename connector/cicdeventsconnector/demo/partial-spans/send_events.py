@@ -12,6 +12,7 @@ OTLP/JSON logs. Each run is a new trace.
     build      0 s to 40 s
     scan       starts at 10 s and is never heard of again
     test       20 s to 110 s, changes an attribute at 60 s
+    lint       30 s to 50 s, fails, which doesn't fail the run
 """
 
 import argparse
@@ -32,7 +33,8 @@ ABANDONED_S = 60
 PIPELINE_RUN = "cicd.server.pipeline.run"
 TASK_RUN = "cicd.pipeline.task"
 
-Step = collections.namedtuple("Step", "at span phase attributes note")
+# error is the status description of a span that ends with an error.
+Step = collections.namedtuple("Step", "at span phase attributes note error", defaults=[None])
 
 # Every step is at a multiple of HEARTBEAT_S.
 STEPS = [
@@ -40,7 +42,10 @@ STEPS = [
     Step(0, "build", "started", {}, ""),
     Step(10, "scan", "started", {}, "goes silent from here on"),
     Step(20, "test", "started", {"test.suite.name": "unit"}, "test.suite.name=unit"),
+    Step(30, "lint", "started", {}, ""),
     Step(40, "build", "ended", {"cicd.pipeline.task.run.result": "success"}, "OK"),
+    Step(50, "lint", "ended", {"cicd.pipeline.task.run.result": "failure", "error.type": "lint_failed"},
+         "ERROR, but the run goes on", error="3 problems found"),
     Step(60, "test", "progress", {"test.suite.name": "integration"}, "test.suite.name=integration"),
     Step(110, "test", "ended", {"cicd.pipeline.task.run.result": "success"}, "OK"),
     Step(130, "deploy-prod", "ended", {"cicd.pipeline.result": "success"}, "OK"),
@@ -73,9 +78,10 @@ class Span:
         if parent is not None:
             self.fixed.update({"cicd.span.parent.id": parent.id, "otel.span.parent.origin": "local"})
 
-    def event(self, phase, changes=None):
+    def event(self, phase, changes=None, error=None):
         """Returns the log record of an event that happens now. A progress
-        event without changes is a heartbeat."""
+        event without changes is a heartbeat. An ended event with an error, the
+        status description, gives the span an error status."""
         now = time.time_ns()
         changes = changes or {}
         self.attributes.update(changes)
@@ -90,6 +96,8 @@ class Span:
                 "cicd.span.start_time": self.start,
                 "otel.status_code": "OK",
             }
+            if error is not None:
+                carried.update({"otel.status_code": "ERROR", "otel.status_description": error})
         return {
             "timeUnixNano": str(now),
             "observedTimeUnixNano": str(now),
@@ -111,7 +119,7 @@ class Story:
         self.run_id = str(int(time.time()))
         run = Span(self.trace_id, "deploy-prod", PIPELINE_RUN)
         self.spans = {run.name: run}
-        for name in ("build", "scan", "test"):
+        for name in ("build", "scan", "test", "lint"):
             self.spans[name] = Span(self.trace_id, name, TASK_RUN, parent=run, attributes={
                 "cicd.pipeline.task.name": name,
                 "cicd.pipeline.task.run.id": f"{self.run_id}-{name}",
@@ -140,7 +148,7 @@ class Story:
         events = []
         lines = []
         for step in steps:
-            events.append(self.spans[step.span].event(step.phase, step.attributes))
+            events.append(self.spans[step.span].event(step.phase, step.attributes, step.error))
             lines.append(f"{step.span:<12} {step.phase:<9} {step.note}".rstrip())
             if step.phase == "started" and step.span != SILENT:
                 self.sending.append(step.span)

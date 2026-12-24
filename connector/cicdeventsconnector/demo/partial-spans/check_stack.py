@@ -44,12 +44,18 @@ STORE_TIMEOUT_S = 60
 
 # The story: when to look, and the spans that have ended by then.
 MOMENTS = [
-    (30, set()),
-    (55, {"build"}),
-    (90, {"build", "scan"}),
-    (140, {"build", "scan", "test", "deploy-prod"}),
+    (35, set()),
+    (57, {"build", "lint"}),
+    (90, {"build", "lint", "scan"}),
+    (140, {"build", "lint", "scan", "test", "deploy-prod"}),
 ]
-DURATIONS_S = {"build": 40, "scan": 60, "test": 90, "deploy-prod": 130}
+# The error.type and the status message of the spans that end with an error. All
+# others, the run included, end with the status OK.
+ERRORS = {
+    "lint": ("lint_failed", "3 problems found"),
+    "scan": ("abandoned", "no ended event within 1m0s"),
+}
+DURATIONS_S = {"build": 40, "scan": 60, "test": 90, "lint": 20, "deploy-prod": 130}
 # How far a duration may be off: the connector looks for abandoned spans once
 # per second.
 DURATION_TOLERANCE_S = 3
@@ -250,7 +256,7 @@ def check_story():
         now = time.time_ns()
         hits = stored(story.trace_id)
         span_ids = sorted(hit["_source"]["spanId"] for hit in hits)
-        check(span_ids == sorted(names), "the trace has 4 documents, one per span ID", hits)
+        check(span_ids == sorted(names), f"the trace has {len(names)} documents, one per span ID", hits)
         docs = {names[hit["_source"]["spanId"]]: hit["_source"] for hit in hits}
 
         unfinished = {name for name, doc in docs.items() if is_unfinished(doc)}
@@ -275,7 +281,7 @@ def check_story():
         previous = last_seen
 
         errors = {name: doc["attributes"][ERROR_TYPE] for name, doc in docs.items() if ERROR_TYPE in doc["attributes"]}
-        expected = {send_events.SILENT: "abandoned"} if send_events.SILENT in finished else {}
+        expected = {name: error_type for name, (error_type, _) in ERRORS.items() if name in finished}
         check(errors == expected, f"{ERROR_TYPE}: {errors or 'on no span'}", docs)
         suite = "unit" if at < 60 else "integration"
         check(docs["test"]["attributes"].get("test.suite.name") == suite, f"test: test.suite.name is {suite}", docs["test"])
@@ -285,8 +291,11 @@ def check_story():
 def check_story_end(name, doc):
     seconds = doc["durationInNanos"] / 1e9
     check(abs(seconds - DURATIONS_S[name]) < DURATION_TOLERANCE_S, f"{name}: took {seconds:.1f} s", doc)
-    status = 2 if name == send_events.SILENT else 1
+    status = 2 if name in ERRORS else 1
     check(doc["status"]["code"] == status, f"{name}: status code is {status}", doc)
+    if name in ERRORS:
+        message = ERRORS[name][1]
+        check(doc["status"].get("message") == message, f"{name}: status message is {message!r}", doc)
 
 
 def main():

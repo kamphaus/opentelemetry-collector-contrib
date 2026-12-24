@@ -242,8 +242,8 @@ configuration, an event producer and a short README.
   trace roots. The README states both as limits.
 - **Clocks:** everything runs on one machine, so "last seen" is accurate.
 - **Event producer:** a small program that sends the lifecycle events in real time for this story: a run starts; `build`
-  finishes; `test` reports a change while running, then finishes; `scan` starts and goes silent, so it becomes
-  abandoned; the run ends. It sends heartbeats for every open span except `scan`,
+  finishes; `lint` ends with an error; `test` reports a change while running, then finishes; `scan` starts and goes
+  silent, so it becomes abandoned; the run ends with the status OK. It sends heartbeats for every open span except `scan`,
   takes 2 to 3 minutes, and can be started again for a new trace.
 
 Success is checked by running the story and looking at both sides: the documents in OpenSearch (one per span ID at
