@@ -2,7 +2,7 @@ change_type: enhancement
 
 component: receiver/github
 
-note: With the `webhook.cicd_events` setting, the GitHub receiver sends experimental CI/CD lifecycle events (started, progress, ended) of workflow runs and jobs as logs, from webhooks and from polling GitHub's API.
+note: Add the `webhook.cicd_events` setting, which sends experimental CI/CD lifecycle events of workflow runs and jobs as logs.
 
 issues: [0]
 

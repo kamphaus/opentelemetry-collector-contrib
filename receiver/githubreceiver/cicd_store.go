@@ -112,6 +112,8 @@ func (s *eventStore) load(ctx context.Context) ([]*runEntry, error) {
 	if s == nil {
 		return nil, nil
 	}
+	// If the index can't be read, the next write replaces it. The runs that it
+	// listed stay in the storage, but nothing uses them anymore.
 	value, err := s.client.Get(ctx, storageIndexKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the index of runs: %w", err)

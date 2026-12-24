@@ -237,6 +237,7 @@ The WebHook configuration exposes the following settings:
 [Configuring Service Name](#configuring-service-name) section for more
 information.
 * `include_span_events`: (default = `false`) - When set to `true`, attaches the raw webhook event JSON as a span event. The workflow run event is attached to the workflow run span, and the workflow job event is attached to the job span.
+* `cicd_events`: (optional) - Sends CI/CD events of workflow runs and jobs as logs. See the [CI/CD events](#cicd-events) section for its settings.
 
 The WebHook configuration block also accepts all the [confighttp][cfghttp]
 settings.
@@ -418,9 +419,13 @@ You need:
    - subscribes to the **Workflow runs** and **Workflow jobs** webhook events
      (`workflow_run`, `workflow_job`);
    - has read access to **Actions** (repository permission `Actions: Read-only`).
-4. Recommended: an authenticator, so that the receiver can ask GitHub's API
+4. Strongly recommended: `webhook.secret`, the same as in the App's settings.
+   Without it, anyone who can reach the webhook endpoint can add runs to the
+   receiver's list of open runs. That takes memory, storage and calls to GitHub's
+   API. The receiver logs a warning at the start if there is no secret.
+5. Recommended: an authenticator, so that the receiver can ask GitHub's API
    about open runs.
-5. Recommended: a storage extension, so that open runs survive a restart.
+6. Recommended: a storage extension, so that open runs survive a restart.
 
 The example below uses the
 [`githubappauth`][githubappauth] extension to log in as the GitHub App. It isn't
@@ -580,8 +585,9 @@ A run is checked until one of these happens:
 * `ended` was sent for the run and for all its known jobs. If the run has ended
   and two checks in a row don't list a job, the receiver stops waiting for that
   job. It sends no `ended` for it, because its result is unknown.
-* GitHub answers `404` for the run (it was deleted, or the App has no access to
-  the repository). Its webhooks still count.
+* GitHub answers `404` for the run at two checks in a row (it was deleted, or the
+  App has no access to the repository). Its webhooks still count, and the next
+  one of the run or of one of its jobs starts the checks again.
 * 35 days passed since the receiver first saw the run. GitHub cancels runs at
   that age.
 
@@ -593,15 +599,15 @@ lost, you get its `ended` event, but no span.
 Without `auth`, the receiver never calls GitHub's API. Events only come from
 webhooks. There are no heartbeats, and nothing makes up for lost webhooks or
 refused events. A run or job whose `completed` webhook is lost never gets
-`ended`.
+`ended`, and the run stays on the receiver's list for 35 days.
 
 #### API cost
 
 Each check costs at least two calls per open run: one for the run, and one for
 each 100 jobs. With the default interval of `5m`, a run with up to 100 jobs costs
 24 calls an hour. An installation of a GitHub App has at least 5,000 calls an
-hour. Everything that uses the same installation shares them, so about 200 open
-runs is an upper bound.
+hour, which is enough for about 200 open runs. Some installations have a higher
+limit. Everything that uses the same installation shares the calls.
 
 When GitHub's rate limit is reached, the checks pause until the limit is reset.
 
@@ -614,7 +620,8 @@ With the events enabled (and a logs pipeline):
 * If the logs pipeline refuses an event, the response is `500`. The spans are
   sent first, so they were sent even then. GitHub doesn't redeliver failed
   webhooks by itself, but you can redeliver one by hand in the App's settings on
-  GitHub. Without `auth`, the event is otherwise lost. Only a later webhook of
+  GitHub. If you redeliver a `completed` webhook, its spans are sent a second
+  time. Without `auth`, the event is otherwise lost. Only a later webhook of
   the same run or job can still send `started`. With `auth`, a later check makes
   up for it.
 
@@ -635,7 +642,8 @@ Webhooks that arrive while the collector is down are lost.
 
 * **Without `storage`**, a restart also forgets the open runs. If the
   `completed` webhook of a run or job was lost, no check sends its `ended`, so
-  it stays open at the consumer. A quiet run or job gets no heartbeats until its
+  it stays open at the consumer. A later webhook of the run or of one of its jobs
+  puts the run back on the list, and with `auth` it's checked again. A quiet run or job gets no heartbeats until its
   next webhook. `started` can be sent a second time, with the same IDs,
   timestamp and shared values.
 * **With `storage`**, the list is loaded again at the start. With `auth`, the
@@ -696,7 +704,8 @@ The copies keep the values of the spans:
 * Results stay as GitHub names them. For example, the spans have `timed_out` and
   `startup_failure` where the events have `timeout` and `error`.
 * `cicd.pipeline.task.run.id` is a number on the spans and a string on the
-  events. Convert it if the consumer needs the same type.
+  events. So is `cicd.pipeline.run.id` on the Resource of the run's span. Convert
+  them if the consumer needs the same type.
 
 ### Known limits
 
