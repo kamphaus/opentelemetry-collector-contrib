@@ -425,8 +425,16 @@ You need:
 The example below uses the
 [`githubappauth`][githubappauth] extension to log in as the GitHub App. It isn't
 part of this repository or of the collector's distributions, so you have to
-build a collector that includes it. It also uses the
+build a collector that includes it. The module path for the collector builder is
+`github.com/liatrio/liatrio-otel-collector/extension/githubappauthextension`.
+The example also uses the
 [`file_storage`](../../extension/storage/filestorage) extension.
+
+`githubappauth` brings its own HTTP transport:
+
+* `proxy_url` and `tls` under `cicd_events` have no effect with it. To use a
+  proxy, set the environment variable `HTTPS_PROXY`.
+* It can't be used with a GitHub Enterprise server.
 
 ```yaml
 extensions:
@@ -478,14 +486,13 @@ All settings are under `webhook.cicd_events`:
 
 * `enabled`: (default = `false`) - Send CI/CD events.
 * `poll_interval`: (default = `5m`, at least `30s`) - How often open runs are
-checked with GitHub's API. This is also the interval of the heartbeats.
+checked with GitHub's API.
 * `storage`: (optional) - The ID of a storage extension for the list of open
 runs.
 * `auth`: (optional) - The authenticator for GitHub's API. The receiver asks
 GitHub's API only if this is set.
 * `endpoint`: (optional) - Only for a GitHub Enterprise server: its root URL,
-without the `api` subdomain or path. `githubappauth` has no setting for such a
-server.
+without the `api` subdomain or path.
 
 The other [HTTP client settings][cfghttpclient] are accepted, too. `timeout` is
 `15s` by default.
@@ -493,7 +500,10 @@ The other [HTTP client settings][cfghttpclient] are accepted, too. `timeout` is
 How to choose `poll_interval`:
 
 * A consumer of the events may give up on a run or job that was quiet for too
-long. Set `poll_interval` well below that time.
+long. A check sends no heartbeat if another event was sent since the last
+check. So the events of an open run or job can be two intervals apart, and more
+if a check fails. Set `poll_interval` to at most a third of the time after which
+the consumer gives up.
 * A lost `completed` webhook is noticed after one to two intervals.
 * A shorter interval uses more of GitHub's [API quota](#api-cost).
 
@@ -527,7 +537,10 @@ Events that follow from checks of GitHub's API (only with `auth`):
 | is `completed`, for a job that neither a webhook nor an earlier check has seen | none |
 
 After `ended`, nothing more is sent for that run or job. So a late webhook, or
-webhooks that arrive in the wrong order, don't open it again.
+webhooks that arrive in the wrong order, don't open it again. The receiver only
+remembers this until one hour after the run and its known jobs ended, and across
+a restart only with `storage`. A webhook that comes later, for example one that
+you redeliver by hand, sends events again.
 
 A webhook of a job doesn't send an event for its run. The receiver only notes the
 run, so that the next check can report it, even if the run's own webhooks are
@@ -587,7 +600,8 @@ refused events. A run or job whose `completed` webhook is lost never gets
 Each check costs at least two calls per open run: one for the run, and one for
 each 100 jobs. With the default interval of `5m`, a run with up to 100 jobs costs
 24 calls an hour. An installation of a GitHub App has at least 5,000 calls an
-hour, which is enough for about 200 open runs.
+hour. Everything that uses the same installation shares them, so about 200 open
+runs is an upper bound.
 
 When GitHub's rate limit is reached, the checks pause until the limit is reset.
 
@@ -599,14 +613,16 @@ With the events enabled (and a logs pipeline):
   instead of `204`.
 * If the logs pipeline refuses an event, the response is `500`. The spans are
   sent first, so they were sent even then. GitHub doesn't redeliver failed
-  webhooks by itself. Without `auth`, the event is lost. Only a later webhook of
+  webhooks by itself, but you can redeliver one by hand in the App's settings on
+  GitHub. Without `auth`, the event is otherwise lost. Only a later webhook of
   the same run or job can still send `started`. With `auth`, a later check makes
   up for it.
 
 The receiver sends the events of one run one at a time. So webhooks of the same
 run (and of its jobs) wait for each other while the logs pipeline is slow. The
 webhook server's `write_timeout` is only `500ms` by default, and GitHub gets no
-response from a webhook that takes longer. Make the logs pipeline answer fast:
+response from a webhook that takes longer. You can raise `webhook.write_timeout`
+up to `10s`. Also make the logs pipeline answer fast:
 use an exporter with a [sending queue][exporterhelper] (the OTLP exporters have
 one by default), or batching. An event that is in a queue counts as accepted.
 The receiver doesn't send it again if the export fails later.
@@ -615,10 +631,16 @@ The receiver doesn't send it again if the export fails later.
 
 The receiver keeps the list of open runs in memory.
 
-* **Without `storage`**, a restart forgets the open runs. A quiet run or job gets
-  no heartbeats until its next webhook. `started` can be sent a second time,
-  with the same IDs, timestamp and shared values.
-* **With `storage`**, the list is loaded again at the start. It is saved in the
+Webhooks that arrive while the collector is down are lost.
+
+* **Without `storage`**, a restart also forgets the open runs. If the
+  `completed` webhook of a run or job was lost, no check sends its `ended`, so
+  it stays open at the consumer. A quiet run or job gets no heartbeats until its
+  next webhook. `started` can be sent a second time, with the same IDs,
+  timestamp and shared values.
+* **With `storage`**, the list is loaded again at the start. With `auth`, the
+  checks then send the `ended` events that were missed for the runs on the list.
+  This is the main reason to configure `storage`. The list is saved in the
   background, after the events were sent. After a crash, the last changes can be
   missing. Then events can be sent twice, or `progress` after `ended`. If saving
   fails, the receiver logs an error and goes on in memory.
@@ -637,33 +659,60 @@ their span attributes, following the semantic conventions, won't recognise
 them. This matters when a span arrives before any event of it, as for skipped
 jobs: the consumer may then report the job twice.
 
-To avoid this, copy these attributes from the Resource to the span before the
-consumer gets it, for example with the
-[`transform`](../../processor/transformprocessor) processor:
+To avoid this, copy the attributes from the Resource to the span before the
+consumer gets it. This example does it with the
+[`transform`](../../processor/transformprocessor) processor. Add it to the
+traces pipeline:
 
-| Attribute on the span | Copy of this Resource attribute |
-| --- | --- |
-| Run: `cicd.pipeline.result` | `cicd.pipeline.run.status` |
-| Job: `cicd.pipeline.task.name` | `cicd.pipeline.name` |
-| Job: `cicd.pipeline.task.run.id` | `cicd.pipeline.task.run.id` |
-| Job: `cicd.pipeline.task.run.url.full` | `cicd.pipeline.task.run.url.full` |
-| Job: `cicd.pipeline.task.run.result` | `cicd.pipeline.run.task.status`. For conclusions other than `success`, `failure`, `skipped` and `cancelled`, it is `cicd.pipeline.run.status`. |
+```yaml
+processors:
+    transform/semconv:
+        trace_statements:
+            # The run's span.
+            - conditions:
+                  - span.kind == SPAN_KIND_SERVER
+              statements:
+                  - set(span.attributes["cicd.pipeline.result"], resource.attributes["cicd.pipeline.run.status"])
+            # The job's span.
+            - conditions:
+                  - span.kind == SPAN_KIND_INTERNAL and span.name == resource.attributes["cicd.pipeline.name"]
+              statements:
+                  - set(span.attributes["cicd.pipeline.task.name"], resource.attributes["cicd.pipeline.name"])
+                  - set(span.attributes["cicd.pipeline.task.run.id"], resource.attributes["cicd.pipeline.task.run.id"])
+                  - set(span.attributes["cicd.pipeline.task.run.url.full"], resource.attributes["cicd.pipeline.task.run.url.full"])
+                  # The receiver puts some results of jobs under the run's key.
+                  - set(span.attributes["cicd.pipeline.task.run.result"], resource.attributes["cicd.pipeline.run.status"])
+                    where resource.attributes["cicd.pipeline.run.status"] != nil
+                  - set(span.attributes["cicd.pipeline.task.run.result"], resource.attributes["cicd.pipeline.run.task.status"])
+                    where resource.attributes["cicd.pipeline.run.task.status"] != nil
+```
 
-The run's span has the kind `SERVER`. The job's span has the kind `INTERNAL` and
-the name in `cicd.pipeline.name`. Don't copy the attributes to the step and queue
-spans, which share the job's Resource.
+The step and queue spans share the job's Resource, so the second condition also
+checks the name. A step with the same name as its job gets the job's attributes,
+too.
+
+The copies keep the values of the spans:
+
+* Results stay as GitHub names them. For example, the spans have `timed_out` and
+  `startup_failure` where the events have `timeout` and `error`.
+* `cicd.pipeline.task.run.id` is a number on the spans and a string on the
+  events. Convert it if the consumer needs the same type.
 
 ### Known limits
 
 * Use one receiver instance. With several, each one only knows the runs whose
   webhooks it got.
 * `githubappauth` logs in to one installation of the App. Runs of other
-  installations get events from webhooks, but no heartbeats.
+  installations get events from webhooks, but no heartbeats. It can't be used
+  with a GitHub Enterprise server.
 * If all webhooks of a run and of its jobs are lost, there are no events for it.
   A job whose webhooks are all lost is only found if it is still open at a check.
 * If GitHub's API can't be reached for a long time, there are no heartbeats, and
   a consumer may give up on quiet runs.
-* Events can be sent twice, or `progress` after `ended`, after a crash.
+* Events can be sent twice: after a crash, after a restart without `storage`, or
+  when a webhook arrives again after the receiver forgot that the run or job
+  ended. After a crash, `progress` can also follow `ended`. Consumers should
+  tolerate duplicates.
 
 [cicdevents]: https://github.com/open-telemetry/semantic-conventions/pull/4382
 [githubappauth]: https://github.com/liatrio/liatrio-otel-collector/tree/main/extension/githubappauthextension
