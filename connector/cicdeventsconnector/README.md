@@ -131,6 +131,8 @@ exported span arrived, as `cicd-events.md` describes:
 - The status is `Error` with the description `no ended event within
   <abandoned_timeout>`, for example `no ended event within 30m0s`.
 - `error.type` is set to `abandoned`, unless an event carried `error.type`.
+- With `emit_in_progress_spans`, `cicd.span.last_seen` holds the time of its last
+  event, see [In-progress spans](#in-progress-spans-experimental).
 - A `cicd.pipeline.result` or `cicd.pipeline.task.run.result` that an event
   carried is kept. Otherwise the span has none, because the result isn't known.
 
@@ -337,8 +339,15 @@ from a final span:
 - The status is `Unset`.
 - The `cicd.span.last_seen` attribute holds the collector time at which the
   span's last event of any type arrived, heartbeats included, as an int in
-  nanoseconds since the UNIX epoch. The name is a placeholder. Final spans don't
-  have this attribute.
+  nanoseconds since the UNIX epoch. The name is a placeholder.
+
+An abandoned span keeps `cicd.span.last_seen`, if this option is enabled. Its end
+time is when the connector gave up on it, so its duration contains
+`abandoned_timeout`. The attribute tells how much of the duration is known: the
+work ran at least until the last-seen time, and may have stopped at any point after
+it. If the abandoned span has to be sent again and events still arrive meanwhile,
+the last-seen time is after the end time, which doesn't change. Other final spans
+don't have the attribute.
 
 ### When snapshots are sent
 

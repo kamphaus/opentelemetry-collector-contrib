@@ -53,13 +53,25 @@ func assertSnapshot(t *testing.T, sp ptrace.Span, lastSeen time.Time) {
 	assert.Equal(t, lastSeen.UnixNano(), v.Int())
 }
 
-// assertFinal checks that sp is a final span with the given status.
-func assertFinal(t *testing.T, sp ptrace.Span, status ptrace.StatusCode) {
+// assertEnded checks that sp is the final span of a span that ended.
+func assertEnded(t *testing.T, sp ptrace.Span) {
 	t.Helper()
 	assert.NotEqual(t, pcommon.Timestamp(0), sp.EndTimestamp())
-	assert.Equal(t, status, sp.Status().Code())
+	assert.Equal(t, ptrace.StatusCodeOk, sp.Status().Code())
 	_, ok := sp.Attributes().Get(state.AttrLastSeen)
 	assert.False(t, ok)
+}
+
+// assertAbandoned checks that sp is the final span of a span that was last seen
+// at lastSeen and declared abandoned at end.
+func assertAbandoned(t *testing.T, sp ptrace.Span, lastSeen, end time.Time) {
+	t.Helper()
+	assert.Equal(t, pcommon.NewTimestampFromTime(end), sp.EndTimestamp())
+	assert.Equal(t, ptrace.StatusCodeError, sp.Status().Code())
+	v, ok := sp.Attributes().Get(state.AttrLastSeen)
+	require.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeInt, v.Type())
+	assert.Equal(t, lastSeen.UnixNano(), v.Int())
 }
 
 func assertSnapshotsEmitted(t *testing.T, c *testConn, want int64) {
@@ -95,6 +107,11 @@ func TestSnapshotsOffByDefault(t *testing.T) {
 	c.at(t, t0, 30*time.Minute)
 	st.client.setBatchErr(nil)
 	assert.Equal(t, 1, c.sink.callCount())
+	spans := c.spans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, ptrace.StatusCodeError, spans[0].Status().Code())
+	_, ok := spans[0].Attributes().Get(state.AttrLastSeen)
+	assert.False(t, ok, "an abandoned span has no last-seen time either")
 	assert.Empty(t, c.snapshots)
 	assertNoMetric(t, c, "snapshots_emitted")
 }
@@ -192,7 +209,7 @@ func TestNoSnapshotAfterEnded(t *testing.T) {
 	assert.Equal(t, 1, c.sink.callCount())
 	spans := c.spans()
 	require.Len(t, spans, 1)
-	assertFinal(t, spans[0], ptrace.StatusCodeOk)
+	assertEnded(t, spans[0])
 	assertNoMetric(t, c, "snapshots_emitted")
 }
 
@@ -206,7 +223,7 @@ func TestNoSnapshotAfterFinal(t *testing.T) {
 	spans := c.spans()
 	require.Len(t, spans, 2)
 	assertSnapshot(t, spans[0], t0)
-	assertFinal(t, spans[1], ptrace.StatusCodeOk)
+	assertEnded(t, spans[1])
 	assert.Empty(t, c.snapshots)
 
 	c.at(t, t0, 7*time.Second)
@@ -214,6 +231,27 @@ func TestNoSnapshotAfterFinal(t *testing.T) {
 	c.at(t, t0, 8*time.Second)
 	assert.Equal(t, 2, c.sink.callCount())
 	assert.Empty(t, c.snapshots)
+}
+
+// TestAbandonedHoldsLastHeartbeat checks that the last-seen time of an abandoned
+// span is the one of its last event, also after a restart.
+func TestAbandonedHoldsLastHeartbeat(t *testing.T) {
+	st := newTestStorage()
+	first := newTestConnector(t, snapshotConfig(), st)
+	t0 := first.clock.Now()
+	first.consume(t, started(1))
+	first.at(t, t0, 10*time.Minute)
+	first.consume(t, progress(1))
+	lastSeen := t0.Add(10 * time.Minute)
+	first.at(t, t0, 39*time.Minute)
+	assertSnapshot(t, first.spans()[1], lastSeen)
+	require.NoError(t, first.Shutdown(t.Context()))
+
+	second := newTestConnector(t, snapshotConfig(), st)
+	second.at(t, t0, 40*time.Minute)
+	spans := second.spans()
+	require.Len(t, spans, 1)
+	assertAbandoned(t, spans[0], lastSeen, t0.Add(40*time.Minute))
 }
 
 func TestSnapshotThenAbandoned(t *testing.T) {
@@ -229,7 +267,7 @@ func TestSnapshotThenAbandoned(t *testing.T) {
 	spans := c.spans()
 	require.Len(t, spans, 2)
 	assertSnapshot(t, spans[0], t0)
-	assertFinal(t, spans[1], ptrace.StatusCodeError)
+	assertAbandoned(t, spans[1], t0, t0.Add(30*time.Minute))
 	assert.Empty(t, c.snapshots)
 	assertSnapshotsEmitted(t, c, 1)
 	assertSpansEmitted(t, c, map[string]int64{"abandoned": 1})
@@ -251,7 +289,7 @@ func TestNoSnapshotAfterDeclaredAbandoned(t *testing.T) {
 	c.at(t, t0, 30*time.Minute+time.Second)
 	spans := c.spans()
 	require.Len(t, spans, 2)
-	assertFinal(t, spans[1], ptrace.StatusCodeError)
+	assertAbandoned(t, spans[1], t0.Add(30*time.Minute), t0.Add(30*time.Minute))
 	assertSnapshotsEmitted(t, c, 1)
 }
 
@@ -287,11 +325,11 @@ func TestNoSnapshotAfterUnsavedAbandoned(t *testing.T) {
 			spans := c.spans()
 			if sinkErr == nil {
 				require.Len(t, spans, 3)
-				assertFinal(t, spans[1], ptrace.StatusCodeError)
+				assertAbandoned(t, spans[1], t0, t0.Add(30*time.Minute))
 			} else {
 				require.Len(t, spans, 2)
 			}
-			assertFinal(t, spans[len(spans)-1], ptrace.StatusCodeOk)
+			assertEnded(t, spans[len(spans)-1])
 			assert.Empty(t, c.snapshots)
 			assertSnapshotsEmitted(t, c, 1)
 		})
@@ -329,7 +367,7 @@ func TestFinalBeforeSnapshotsInTick(t *testing.T) {
 		spans := c.spans()
 		require.Len(t, spans, 2)
 		assert.Equal(t, pcommon.SpanID{2}, spans[0].SpanID())
-		assertFinal(t, spans[0], ptrace.StatusCodeOk)
+		assertEnded(t, spans[0])
 		assert.Equal(t, pcommon.SpanID{1}, spans[1].SpanID())
 		assertSnapshot(t, spans[1], t0)
 	})
@@ -341,7 +379,7 @@ func TestFinalBeforeSnapshotsInTick(t *testing.T) {
 		c.at(t, t0, 5*time.Second)
 		assert.Equal(t, 2, c.sink.callCount())
 		require.Len(t, c.spans(), 1)
-		assertFinal(t, c.spans()[0], ptrace.StatusCodeOk)
+		assertEnded(t, c.spans()[0])
 		require.NotNil(t, c.entries[spanKey(1)].Tombstone)
 		require.NotNil(t, c.entries[spanKey(2)].Record)
 		assertSpansEmitted(t, c, map[string]int64{"ended": 1})
@@ -357,7 +395,7 @@ func TestFinalBeforeSnapshotsInTick(t *testing.T) {
 		assertSnapshot(t, c.spans()[0], t0)
 		c.at(t, t0, 6*time.Second)
 		require.Len(t, c.spans(), 2)
-		assertFinal(t, c.spans()[1], ptrace.StatusCodeOk)
+		assertEnded(t, c.spans()[1])
 	})
 	t.Run("failed commit", func(t *testing.T) {
 		st := newTestStorage()
@@ -369,7 +407,7 @@ func TestFinalBeforeSnapshotsInTick(t *testing.T) {
 		st.client.setBatchErr(nil)
 		spans := c.spans()
 		require.Len(t, spans, 2, "a storage error doesn't hold back snapshots")
-		assertFinal(t, spans[0], ptrace.StatusCodeOk)
+		assertEnded(t, spans[0])
 		assertSnapshot(t, spans[1], t0)
 	})
 }
@@ -449,7 +487,7 @@ func TestSnapshotFailureDoesNotDelayFinal(t *testing.T) {
 	c.at(t, t0, 12*time.Second)
 	spans := c.spans()
 	require.Len(t, spans, 1)
-	assertFinal(t, spans[0], ptrace.StatusCodeOk)
+	assertEnded(t, spans[0])
 	c.at(t, t0, time.Minute)
 	assert.Equal(t, 5, c.sink.callCount())
 	assert.Empty(t, c.snapshots)
@@ -510,7 +548,7 @@ func TestOptionDisabledAfterRestart(t *testing.T) {
 	c.consume(t, ended(1))
 	c.at(t, t0, 6*time.Second)
 	require.Len(t, c.spans(), 1)
-	assertFinal(t, c.spans()[0], ptrace.StatusCodeOk)
+	assertEnded(t, c.spans()[0])
 	assertNoMetric(t, c, "snapshots_emitted")
 }
 
@@ -678,7 +716,7 @@ func TestEndedDuringSnapshot(t *testing.T) {
 	spans := c.spans()
 	require.Len(t, spans, 2)
 	assertSnapshot(t, spans[0], t0)
-	assertFinal(t, spans[1], ptrace.StatusCodeOk)
+	assertEnded(t, spans[1])
 }
 
 // TestShutdownCancelsBlockedSnapshot also checks that an exported span waiting

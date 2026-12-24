@@ -26,8 +26,9 @@ const (
 	errorTypeAbandoned = "abandoned"
 )
 
-// AttrLastSeen is the attribute of a snapshot holding the collector time of the
-// span's last event, in nanoseconds since the UNIX epoch.
+// AttrLastSeen is the attribute holding the collector time of the span's last
+// event, in nanoseconds since the UNIX epoch. Snapshots have it, and so do
+// abandoned spans if snapshots are enabled.
 const AttrLastSeen = "cicd.span.last_seen"
 
 // BuildSpan returns a new ResourceSpans holding the span r describes, without
@@ -71,8 +72,15 @@ func (r *Record) BuildSnapshot() ptrace.ResourceSpans {
 	s.SetEndTimestamp(0)
 	s.Status().SetCode(ptrace.StatusCodeUnset)
 	s.Status().SetMessage("")
-	s.Attributes().PutInt(AttrLastSeen, r.LastSeen.UnixNano())
+	r.PutLastSeen(rs)
 	return rs
+}
+
+// PutLastSeen sets AttrLastSeen on the span in rs, which was built from r. On an
+// abandoned span, it can be after the end time: the end time is kept while the
+// span is sent again, but events can still arrive.
+func (r *Record) PutLastSeen(rs ptrace.ResourceSpans) {
+	rs.ScopeSpans().At(0).Spans().At(0).Attributes().PutInt(AttrLastSeen, r.LastSeen.UnixNano())
 }
 
 // buildCommon returns a copy of the draft with what BuildSpan and BuildSnapshot

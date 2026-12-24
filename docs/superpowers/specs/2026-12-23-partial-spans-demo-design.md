@@ -106,8 +106,11 @@ The span as `BuildSpan` builds it from the stored record, with these differences
 The start time and name fallbacks still apply. `cicd.pipeline.run.state` stays off the span, as today.
 
 The last-seen time is the one the record already stores for `abandoned_timeout`, on the Collector's clock. The span is
-therefore declared abandoned `abandoned_timeout` after the time shown, startup grace aside. The final span, ended or
-abandoned, doesn't carry the attribute, so replacing the snapshot removes it.
+therefore declared abandoned `abandoned_timeout` after the time shown, startup grace aside.
+
+An abandoned span keeps the attribute when the option is on (decided by the user on 2026-12-24; before, no final span
+had it). Its end time is when the connector gave up, so without the attribute its duration hides when the span went
+silent. An ended span doesn't carry it, so replacing the snapshot removes it.
 
 ### When it is sent
 
@@ -157,8 +160,8 @@ keeps meaning finished spans.
   (`sending_queue: num_consumers: 1`).
   `metadata.yaml`, `config.schema.yaml` and generated files are updated.
 - Unit tests with the fake clock for each rule above, including: off by default, a heartbeat sends one with a
-  newer last-seen time and otherwise the same span, the attribute is absent from final and abandoned spans, order with
-  final and abandoned spans, retry, restart, and both cases with the traces input.
+  newer last-seen time and otherwise the same span, the attribute is absent from ended spans, abandoned spans have it
+  only when the option is on, order with final and abandoned spans, retry, restart, and both cases with the traces input.
 - An end-to-end test in the running-Collector suite: started, progress, ended gives snapshot, snapshot, final.
 
 ## Part 2: Discover Traces patch
@@ -196,18 +199,18 @@ deploy-prod   ████████████████████▒▒
 
 | Place | In progress | Abandoned |
 | --- | --- | --- |
-| Timeline bar | Solid from the start to the last-seen time, then striped to the time the page loaded its data. Label "In progress, last seen 3s ago" | Error color, dashed outline, up to the abandon time. Label "Abandoned" |
-| Bar tooltip | "In progress", start, last-seen time, and time elapsed so far. No end | As today, plus "Abandoned" and the status message |
+| Timeline bar | Solid from the start to the last-seen time, then striped to the time the page loaded its data. Label "In progress, last seen 3s ago" | Error color, solid to the last-seen time, then striped to the abandon time. Without a last-seen time, solid with a dashed outline. Label "Abandoned" |
+| Bar tooltip | "In progress", start, last-seen time, and time elapsed so far. No end | As today, plus "Abandoned", the status message and the last-seen time |
 | Duration column | "In progress" | Duration, plus "Abandoned" |
-| Span details | Status "In progress", duration "4 min so far", and "Last seen" with the time | Status "Abandoned", with the status message |
+| Span details | Status "In progress", duration "4 min so far", and "Last seen" with the time | Status "Abandoned", with the status message, and "Last seen" with the time |
 | Traces list, duration cell | "In progress" | As today |
 | Latency chart above the list | Left out of the average, by the Data Prepper step in part 3 | As today |
 
 - When `scan` is declared abandoned, its bar becomes the abandoned one and its label "Abandoned".
 - An in-progress span without `cicd.span.last_seen`, from another source, gets a fully striped bar and the label
-  "In progress". The attribute never affects a span's state.
+  "In progress". An abandoned span without it is solid. The attribute never affects a span's state.
 - The last-seen time is on the Collector's clock, the start on the producer's and "now" on the browser's. The page keeps
-  it between the start and "now".
+  it between the start and "now", or the end of an abandoned span.
 - All bars of one page use the same "now", taken when the data was loaded. If a producer's clock is ahead, "now" is at
   least the latest time in the trace.
 - An abandoned span still counts as an error in filters and error counts.
@@ -242,8 +245,8 @@ configuration, an event producer and a short README.
   trace roots. The README states both as limits.
 - **Clocks:** everything runs on one machine, so "last seen" is accurate.
 - **Event producer:** a small program that sends the lifecycle events in real time for this story: a run starts; `build`
-  finishes; `lint` ends with an error; `test` reports a change while running, then finishes; `scan` starts and goes
-  silent, so it becomes abandoned; the run ends with the status OK. It sends heartbeats for every open span except `scan`,
+  finishes; `lint` ends with an error; `test` reports a change while running, then finishes; `scan` starts, sends
+  one heartbeat and goes silent, so it becomes abandoned; the run ends with the status OK. It sends heartbeats for every other open span,
   takes 2 to 3 minutes, and can be started again for a new trace.
 
 Success is checked by running the story and looking at both sides: the documents in OpenSearch (one per span ID at

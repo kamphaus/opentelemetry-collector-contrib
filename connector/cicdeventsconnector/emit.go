@@ -273,11 +273,13 @@ func (c *cicdConnector) collectDue(now time.Time) (b batch, ok bool) {
 	for _, k := range b.due {
 		rec := recs[k]
 		rs, fallback, inconsistencies := rec.BuildSpan(c.cfg.AbandonedTimeout)
-		g.add(rs)
 		outcome := outcomeAbandoned
 		if rec.HasEnded() {
 			outcome = outcomeEnded
+		} else if c.cfg.EmitInProgressSpans {
+			rec.PutLastSeen(rs)
 		}
+		g.add(rs)
 		b.fx.count(c.tb.ConnectorCicdeventsSpansEmitted, attribute.String("outcome", outcome))
 		if fallback {
 			b.fx.count(c.tb.ConnectorCicdeventsStartTimeFallbacks)
