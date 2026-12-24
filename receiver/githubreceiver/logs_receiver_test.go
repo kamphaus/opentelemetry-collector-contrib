@@ -215,12 +215,41 @@ func TestUnconvertibleWebhook(t *testing.T) {
 	assert.Zero(t, sink.SpanCount())
 }
 
-// GitHub always sends the repository, so only a hand-made request lacks it.
-func TestWebhookWithoutRepository(t *testing.T) {
-	for _, eventType := range []string{"workflow_run", "workflow_job"} {
-		t.Run(eventType, func(t *testing.T) {
-			traces := new(consumertest.TracesSink)
+// GitHub always sends the repository and the run or job with their IDs, so only
+// a hand-made request lacks one of them.
+func TestWebhookWithoutRunOrJob(t *testing.T) {
+	const repo = `"repository":{"name":"repo","full_name":"org/repo","owner":{"login":"org"}}`
+	tests := []struct {
+		name      string
+		eventType string
+		payload   string
+		// completed says that the payload is of a completed run or job. Its spans
+		// go first, so these cases have no traces pipeline: what is tested here
+		// is the event.
+		completed bool
+	}{
+		{name: "run, empty", eventType: "workflow_run", payload: `{}`},
+		{name: "run, only repository", eventType: "workflow_run", payload: `{` + repo + `}`},
+		{name: "run without repository", eventType: "workflow_run", payload: `{"workflow_run":{"id":1,"status":"in_progress"}}`},
+		{name: "run without repository, completed", eventType: "workflow_run", payload: `{"workflow_run":{"id":1,"status":"completed"}}`, completed: true},
+		{name: "run without ID", eventType: "workflow_run", payload: `{` + repo + `,"workflow_run":{"status":"in_progress"}}`},
+		{name: "run without ID, completed", eventType: "workflow_run", payload: `{` + repo + `,"workflow_run":{"status":"completed"}}`, completed: true},
+		{name: "job, empty", eventType: "workflow_job", payload: `{}`},
+		{name: "job, only repository", eventType: "workflow_job", payload: `{` + repo + `}`},
+		{name: "job without repository", eventType: "workflow_job", payload: `{"workflow_job":{"id":10,"run_id":1,"status":"queued"}}`},
+		{name: "job without repository, completed", eventType: "workflow_job", payload: `{"workflow_job":{"id":10,"run_id":1,"status":"completed"}}`, completed: true},
+		{name: "job without ID", eventType: "workflow_job", payload: `{` + repo + `,"workflow_job":{"run_id":1,"status":"queued"}}`},
+		{name: "job without ID, completed", eventType: "workflow_job", payload: `{` + repo + `,"workflow_job":{"run_id":1,"status":"completed"}}`, completed: true},
+		{name: "job without run ID", eventType: "workflow_job", payload: `{` + repo + `,"workflow_job":{"id":10,"status":"queued"}}`},
+		{name: "job without run ID, completed", eventType: "workflow_job", payload: `{` + repo + `,"workflow_job":{"id":10,"status":"completed"}}`, completed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			logs := new(consumertest.LogsSink)
+			var traces consumer.Traces
+			if !tt.completed {
+				traces = consumertest.NewNop()
+			}
 			gtr := newCICDEventsTestReceiver(t, traces, logs)
 
 			var serverLog bytes.Buffer
@@ -228,10 +257,10 @@ func TestWebhookWithoutRepository(t *testing.T) {
 			server.Config.ErrorLog = log.New(&serverLog, "", 0)
 			server.Start()
 
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader("{}"))
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader(tt.payload))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-GitHub-Event", eventType)
+			req.Header.Set("X-GitHub-Event", tt.eventType)
 			resp, err := server.Client().Do(req)
 
 			// Close waits for the handler, so that the server log is complete.
@@ -241,7 +270,6 @@ func TestWebhookWithoutRepository(t *testing.T) {
 			require.NoError(t, resp.Body.Close())
 			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 			assert.Zero(t, logs.LogRecordCount())
-			assert.Zero(t, traces.SpanCount())
 			assert.Empty(t, gtr.tracker.entries)
 		})
 	}

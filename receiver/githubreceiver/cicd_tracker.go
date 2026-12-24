@@ -43,7 +43,9 @@ const (
 )
 
 var (
+	errMissingRunID      = errors.New("workflow_run.id is missing")
 	errMissingJobID      = errors.New("workflow_job.id is missing")
+	errMissingJobRunID   = errors.New("workflow_job.run_id is missing")
 	errMissingRepository = errors.New("repository is missing")
 )
 
@@ -154,6 +156,10 @@ func (t *tracker) useStore(ctx context.Context, store *eventStore) {
 // is only used if the run isn't on the list yet.
 func (t *tracker) handleRun(ctx context.Context, res pcommon.Resource, e *github.WorkflowRunEvent) error {
 	run := e.GetWorkflowRun()
+	if run.GetID() == 0 {
+		// This also covers a webhook without the run itself.
+		return errMissingRunID
+	}
 	entry := t.lockEntry(runKey{RunID: run.GetID(), Attempt: run.GetRunAttempt()}, e.GetRepo(), res)
 	defer t.releaseEntry(entry)
 
@@ -181,6 +187,10 @@ func (t *tracker) handleJob(ctx context.Context, res pcommon.Resource, e *github
 	if job.GetID() == 0 {
 		// Such jobs can't be told apart, so none may get on the list.
 		return errMissingJobID
+	}
+	if job.GetRunID() == 0 {
+		// It can't be matched to a run.
+		return errMissingJobRunID
 	}
 	entry := t.lockEntry(runKey{RunID: job.GetRunID(), Attempt: int(job.GetRunAttempt())}, e.GetRepo(), res)
 	defer t.releaseEntry(entry)
