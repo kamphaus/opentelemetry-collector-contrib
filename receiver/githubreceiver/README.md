@@ -25,6 +25,16 @@
   - [Configuring Service Name](#configuring-service-name)
   - [Configuration a GitHub App](#configuration-a-github-app)
   - [Custom Properties as Resource Attributes](#custom-properties-as-resource-attributes)
+- [CI/CD events](#cicd-events)
+  - [Setup](#setup)
+  - [Settings](#settings)
+  - [Which event is sent when](#which-event-is-sent-when)
+  - [Content of the events](#content-of-the-events)
+  - [Polling GitHub's API](#polling-githubs-api)
+  - [What changes for webhooks](#what-changes-for-webhooks)
+  - [Restarts and crashes](#restarts-and-crashes)
+  - [Using the events together with the spans](#using-the-events-together-with-the-spans)
+  - [Known limits](#known-limits)
 
 ## Overview
 
@@ -33,7 +43,8 @@ The GitHub receiver receives data from [GitHub](https://github.com) via two meth
 1. Scrapes [version control system][vcsm] metrics from GitHub repositories and
 organizations using the GraphQL and REST APIs.
 2. Receives GitHub Actions events by serving a webhook endpoint, converting
-those events into traces.
+those events into traces. It can also send [CI/CD events](#cicd-events) as logs
+while workflows run.
 
 ## Metrics - Getting Started
 
@@ -379,6 +390,285 @@ Examples of key transformations:
 
 **Note**:
 The `service_name` custom property is handled specially and is not added as a resource attribute with the prefix. Instead, it's used to set the `service.name` resource attribute directly, as described in the [Configuring Service Name](#configuring-service-name) section.
+
+## CI/CD events
+
+Spans only exist once a workflow run or job has ended. With this feature, the
+receiver also reports runs and jobs while they are still going. It sends
+`started`, `progress` and `ended` events as logs. They have the same trace and
+span IDs as the receiver's spans.
+
+> **Experimental:** the events follow a
+> [proposal for the semantic conventions][cicdevents] that isn't accepted yet.
+> Event names and attributes can change. The logs signal has the stability
+> [development].
+
+The feature is off by default. When it is off, the receiver works as described
+above.
+
+### Setup
+
+You need:
+
+1. `webhook.cicd_events.enabled: true`.
+2. The receiver in a logs pipeline. The same receiver can be in a traces
+   pipeline, too. Both then use the same webhook server and port. Either
+   pipeline also works alone.
+3. A [GitHub App](#configuring-a-github-app) that:
+   - subscribes to the **Workflow runs** and **Workflow jobs** webhook events
+     (`workflow_run`, `workflow_job`);
+   - has read access to **Actions** (repository permission `Actions: Read-only`).
+4. Recommended: an authenticator, so that the receiver can ask GitHub's API
+   about open runs.
+5. Recommended: a storage extension, so that open runs survive a restart.
+
+The example below uses the
+[`githubappauth`][githubappauth] extension to log in as the GitHub App. It isn't
+part of this repository or of the collector's distributions, so you have to
+build a collector that includes it. It also uses the
+[`file_storage`](../../extension/storage/filestorage) extension.
+
+```yaml
+extensions:
+    githubappauth:
+        app_id: 123456
+        installation_id: 12345678
+        private_key_file: /etc/otelcol/github-app.pem
+    file_storage/github:
+        directory: /var/lib/otelcol/github
+        create_directory: true
+
+receivers:
+    github:
+        webhook:
+            endpoint: 0.0.0.0:8088
+            secret: ${env:SECRET_STRING_VAR}
+            cicd_events:
+                enabled: true
+                poll_interval: 5m
+                storage: file_storage/github
+                auth:
+                    authenticator: githubappauth
+        scrapers: # The validation expects at least a dummy scraper config
+            scraper:
+                github_org: my-org
+
+exporters:
+    otlp_http:
+        endpoint: https://otlp.example.com:4318
+
+service:
+    extensions: [githubappauth, file_storage/github]
+    pipelines:
+        traces:
+            receivers: [github]
+            exporters: [otlp_http]
+        logs:
+            receivers: [github]
+            exporters: [otlp_http]
+```
+
+The collector fails to start if `cicd_events.enabled` is `false` and the receiver
+is in a logs pipeline. If it is `true` but there is no logs pipeline, the
+receiver logs a warning, sends no events and doesn't call GitHub's API.
+
+### Settings
+
+All settings are under `webhook.cicd_events`:
+
+* `enabled`: (default = `false`) - Send CI/CD events.
+* `poll_interval`: (default = `5m`, at least `30s`) - How often open runs are
+checked with GitHub's API. This is also the interval of the heartbeats.
+* `storage`: (optional) - The ID of a storage extension for the list of open
+runs.
+* `auth`: (optional) - The authenticator for GitHub's API. The receiver asks
+GitHub's API only if this is set.
+* `endpoint`: (optional) - Only for a GitHub Enterprise server: its root URL,
+without the `api` subdomain or path. `githubappauth` has no setting for such a
+server.
+
+The other [HTTP client settings][cfghttpclient] are accepted, too. `timeout` is
+`15s` by default.
+
+How to choose `poll_interval`:
+
+* A consumer of the events may give up on a run or job that was quiet for too
+long. Set `poll_interval` well below that time.
+* A lost `completed` webhook is noticed after one to two intervals.
+* A shorter interval uses more of GitHub's [API quota](#api-cost).
+
+### Which event is sent when
+
+The event names are:
+
+| | `started` | `progress` | `ended` |
+| --- | --- | --- | --- |
+| Run | `cicd.server.pipeline.run.started` | `cicd.server.pipeline.run.progress` | `cicd.server.pipeline.run.ended` |
+| Job | `cicd.pipeline.task.started` | `cicd.pipeline.task.progress` | `cicd.pipeline.task.ended` |
+
+"Run" means one attempt of a workflow run.
+
+Events that follow from webhooks:
+
+| Webhook | Event |
+| --- | --- |
+| Run or job is not yet `in_progress` (for example `requested`, `queued`, `waiting`) | `started`. Nothing if `started` was already sent. |
+| Run or job `in_progress` | `started` if it wasn't sent yet, else `progress`. |
+| Run or job `completed` | `ended`, also if nothing was sent before (for example for skipped jobs). |
+
+Events that follow from checks of GitHub's API (only with `auth`):
+
+| GitHub says that the run or job | Event |
+| --- | --- |
+| is open, and nothing was sent for it | `started` |
+| is open, and its state changed | `progress` with the change |
+| is open and unchanged | `progress` without attributes (a heartbeat), unless another event was sent for it since the last check |
+| is `completed`, at two checks in a row | `ended`, with the data of the API |
+| is `completed`, for a job that neither a webhook nor an earlier check has seen | none |
+
+After `ended`, nothing more is sent for that run or job. So a late webhook, or
+webhooks that arrive in the wrong order, don't open it again.
+
+A webhook of a job doesn't send an event for its run. The receiver only notes the
+run, so that the next check can report it, even if the run's own webhooks are
+lost.
+
+### Content of the events
+
+Each event is a log record with the event name in the `EventName` field, the
+severity `DEBUG`, and the trace and span ID of the run or job.
+
+* The Resource describes the repository, commit and run: `service.name`, the
+  repository's custom properties, `vcs.repository.name`, `vcs.provider.name`,
+  `vcs.ref.head.name`, `vcs.ref.head.revision`, `cicd.pipeline.name` (the
+  workflow's name, also on jobs), `cicd.pipeline.run.id` and
+  `cicd.pipeline.run.url.full`.
+* `started` and `ended` carry what is known about the run or job, such as
+  `cicd.span.name`, the sender and, for jobs, the parent span ID, the task,
+  labels and runner (`cicd.worker.id`, `cicd.worker.name`,
+  `cicd.pipeline.worker.group.id`, `cicd.pipeline.worker.group.name`,
+  `cicd.pipeline.worker.node.id`). `cicd.pipeline.worker.node.id` is the job's
+  node ID, as on the spans. Events from a check of the API have no sender.
+* `ended` also carries the start time (`cicd.span.start_time`), the result
+  (`cicd.pipeline.result` or `cicd.pipeline.task.run.result`) and the status.
+* `progress` carries the run's state or the job's runner. A heartbeat carries
+  no such attributes.
+
+The attribute keys of the events follow the semantic conventions. Several of them
+differ from the keys on the spans.
+
+### Polling GitHub's API
+
+With `auth`, the receiver checks all open runs when it starts and then every
+`poll_interval`. It only asks about runs that it knows from a webhook.
+
+A run is checked until one of these happens:
+
+* `ended` was sent for the run and for all its known jobs. If the run has ended
+  and two checks in a row don't list a job, the receiver stops waiting for that
+  job. It sends no `ended` for it, because its result is unknown.
+* GitHub answers `404` for the run (it was deleted, or the App has no access to
+  the repository). Its webhooks still count.
+* 35 days passed since the receiver first saw the run. GitHub cancels runs at
+  that age.
+
+A check doesn't create spans. If the `completed` webhook of a run or job is
+lost, you get its `ended` event, but no span.
+
+#### Without `auth`
+
+Without `auth`, the receiver never calls GitHub's API. Events only come from
+webhooks. There are no heartbeats, and nothing makes up for lost webhooks or
+refused events. A run or job whose `completed` webhook is lost never gets
+`ended`.
+
+#### API cost
+
+Each check costs at least two calls per open run: one for the run, and one for
+each 100 jobs. With the default interval of `5m`, a run with up to 100 jobs costs
+24 calls an hour. An installation of a GitHub App has at least 5,000 calls an
+hour, which is enough for about 200 open runs.
+
+When GitHub's rate limit is reached, the checks pause until the limit is reset.
+
+### What changes for webhooks
+
+With the events enabled (and a logs pipeline):
+
+* Webhooks for runs and jobs that aren't `completed` are answered with `200`
+  instead of `204`.
+* If the logs pipeline refuses an event, the response is `500`. The spans are
+  sent first, so they were sent even then. GitHub doesn't redeliver failed
+  webhooks by itself. Without `auth`, the event is lost. Only a later webhook of
+  the same run or job can still send `started`. With `auth`, a later check makes
+  up for it.
+
+The receiver sends the events of one run one at a time. So webhooks of the same
+run (and of its jobs) wait for each other while the logs pipeline is slow. The
+webhook server's `write_timeout` is only `500ms` by default, and GitHub gets no
+response from a webhook that takes longer. Make the logs pipeline answer fast:
+use an exporter with a [sending queue][exporterhelper] (the OTLP exporters have
+one by default), or batching. An event that is in a queue counts as accepted.
+The receiver doesn't send it again if the export fails later.
+
+### Restarts and crashes
+
+The receiver keeps the list of open runs in memory.
+
+* **Without `storage`**, a restart forgets the open runs. A quiet run or job gets
+  no heartbeats until its next webhook. `started` can be sent a second time,
+  with the same IDs, timestamp and shared values.
+* **With `storage`**, the list is loaded again at the start. It is saved in the
+  background, after the events were sent. After a crash, the last changes can be
+  missing. Then events can be sent twice, or `progress` after `ended`. If saving
+  fails, the receiver logs an error and goes on in memory.
+
+The collector fails to start if the storage extension doesn't exist or isn't a
+storage extension.
+
+### Using the events together with the spans
+
+You can send both the events and the spans to a consumer that joins them by
+trace and span ID, for example one that builds spans from the events.
+
+The receiver puts the attributes of the spans on the **Resource**, not on the
+span, and uses some other keys. A consumer that recognises run and job spans by
+their span attributes, following the semantic conventions, won't recognise
+them. This matters when a span arrives before any event of it, as for skipped
+jobs: the consumer may then report the job twice.
+
+To avoid this, copy these attributes from the Resource to the span before the
+consumer gets it, for example with the
+[`transform`](../../processor/transformprocessor) processor:
+
+| Attribute on the span | Copy of this Resource attribute |
+| --- | --- |
+| Run: `cicd.pipeline.result` | `cicd.pipeline.run.status` |
+| Job: `cicd.pipeline.task.name` | `cicd.pipeline.name` |
+| Job: `cicd.pipeline.task.run.id` | `cicd.pipeline.task.run.id` |
+| Job: `cicd.pipeline.task.run.url.full` | `cicd.pipeline.task.run.url.full` |
+| Job: `cicd.pipeline.task.run.result` | `cicd.pipeline.run.task.status`. For conclusions other than `success`, `failure`, `skipped` and `cancelled`, it is `cicd.pipeline.run.status`. |
+
+The run's span has the kind `SERVER`. The job's span has the kind `INTERNAL` and
+the name in `cicd.pipeline.name`. Don't copy the attributes to the step and queue
+spans, which share the job's Resource.
+
+### Known limits
+
+* Use one receiver instance. With several, each one only knows the runs whose
+  webhooks it got.
+* `githubappauth` logs in to one installation of the App. Runs of other
+  installations get events from webhooks, but no heartbeats.
+* If all webhooks of a run and of its jobs are lost, there are no events for it.
+  A job whose webhooks are all lost is only found if it is still open at a check.
+* If GitHub's API can't be reached for a long time, there are no heartbeats, and
+  a consumer may give up on quiet runs.
+* Events can be sent twice, or `progress` after `ended`, after a crash.
+
+[cicdevents]: https://github.com/open-telemetry/semantic-conventions/pull/4382
+[githubappauth]: https://github.com/liatrio/liatrio-otel-collector/tree/main/extension/githubappauthextension
+[cfghttpclient]: https://github.com/open-telemetry/opentelemetry-collector/blob/main/config/confighttp/README.md#client-configuration
+[exporterhelper]: https://github.com/open-telemetry/opentelemetry-collector/blob/main/exporter/exporterhelper/README.md
 
 ## Migration Notes
 
