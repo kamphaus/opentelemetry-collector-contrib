@@ -147,12 +147,7 @@ func (gtr *githubTracesReceiver) newAPIClient(ctx context.Context, host componen
 	if err != nil {
 		return nil, fmt.Errorf("webhook.cicd_events: failed to create the HTTP client: %w", err)
 	}
-	opts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient)}
-	if cfg.Endpoint != "" {
-		// The client needs the endpoint to be the root of the server.
-		opts = append(opts, github.WithEnterpriseURLs(cfg.Endpoint, cfg.Endpoint))
-	}
-	client, err := github.NewClient(opts...)
+	client, err := newPollerClient(httpClient, cfg.Endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("webhook.cicd_events: failed to create the client for GitHub's API: %w", err)
 	}
@@ -202,7 +197,7 @@ func (gtr *githubTracesReceiver) startServer(ctx context.Context, host component
 	// webhook server standup and configuration
 	gtr.server, err = gtr.cfg.WebHook.ServerConfig.ToServer(ctx, host.GetExtensions(), gtr.settings.TelemetrySettings, router)
 	if err != nil {
-		return err
+		return errors.Join(err, ln.Close())
 	}
 
 	gtr.logger.Info("Health check now listening at", zap.String("health_path", gtr.cfg.WebHook.HealthPath))

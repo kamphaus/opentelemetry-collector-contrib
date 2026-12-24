@@ -6,7 +6,6 @@ package githubreceiver // import "github.com/open-telemetry/opentelemetry-collec
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configauth"
+	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
@@ -415,6 +416,95 @@ func TestRefusedEventsOfCheck(t *testing.T) {
 	assert.Empty(t, tr.unfinished())
 }
 
+// Jobs that weren't looked at anymore must not count as missing.
+func TestCheckStopsWithContext(t *testing.T) {
+	tr, pipeline, _ := newTestTracker()
+	sendRun(t, tr, 1, 1, "in_progress")
+	for _, id := range []int64{10, 11, 12} {
+		sendJob(t, tr, id, "queued")
+	}
+	completed := []*github.WorkflowJob{apiJob(10, "completed"), apiJob(11, "completed"), apiJob(12, "completed")}
+	applyAnswer(t, tr, pipeline, apiRun(1, "completed"), completed...)
+	tr.entries[run1].Jobs[12].MissingSeen = 1
+	pipeline.events = nil
+	c := unfinishedRun(t, tr)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr.send = func(ctx context.Context, ld plog.Logs) error {
+		cancel()
+		return pipeline.send(ctx, ld)
+	}
+	require.ErrorIs(t, tr.applyCheck(ctx, c, apiRun(1, "completed"), completed), context.Canceled)
+
+	assert.Equal(t, []string{eventTaskEnded}, pipeline.names())
+	entry := tr.entries[run1]
+	assert.True(t, entry.Jobs[10].Ended)
+	assert.Equal(t, spanState{Started: true, State: "queued", DoneSeen: 1, Rev: 1}, *entry.Jobs[11])
+	assert.Equal(t, spanState{Started: true, State: "queued", DoneSeen: 1, MissingSeen: 1, Rev: 1}, *entry.Jobs[12])
+	assert.False(t, entry.Run.Ended)
+
+	// The context can also end while the check waits for the entry.
+	before := entry.Run
+	require.ErrorIs(t, tr.applyCheck(ctx, unfinishedRun(t, tr), apiRun(1, "completed"), completed), context.Canceled)
+	assert.Equal(t, before, entry.Run)
+	assert.Len(t, pipeline.names(), 1)
+}
+
+// A webhook that comes while a check sends an event waits, and then sees that the
+// event was sent.
+func TestWebhookWaitsForCheck(t *testing.T) {
+	tests := []struct {
+		name    string
+		run     spanState
+		status  string
+		webhook string
+		want    []string
+	}{
+		{name: "started", status: "queued", webhook: "in_progress", want: []string{eventRunStarted, eventRunProgress}},
+		{name: "ended", run: spanState{Started: true, State: "executing", DoneSeen: 1}, status: "completed", webhook: "completed", want: []string{eventRunEnded}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pipeline := &logsPipeline{}
+			sending, release := make(chan struct{}, 1), make(chan struct{})
+			// The webhook asks for the time just before it waits for the entry.
+			var webhookCame atomic.Bool
+			var once sync.Once
+			looking := make(chan struct{})
+			tr := newTracker(func(ctx context.Context, ld plog.Logs) error {
+				select {
+				case sending <- struct{}{}:
+				default:
+				}
+				<-release
+				return pipeline.send(ctx, ld)
+			}, "1.2.3", func() time.Time {
+				if webhookCame.Load() {
+					once.Do(func() { close(looking) })
+				}
+				return eventTime
+			}, zap.NewNop())
+			tr.entries[run1] = &runEntry{Owner: "org", Repo: "repo", Key: run1, Added: eventTime, Run: tt.run, Jobs: map[int64]*spanState{}}
+			c := unfinishedRun(t, tr)
+
+			errs := make(chan error, 2)
+			go func() { errs <- tr.applyCheck(t.Context(), c, apiRun(1, tt.status), nil) }()
+			<-sending
+			webhookCame.Store(true)
+			go func() {
+				errs <- tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, tt.webhook))
+			}()
+			<-looking
+			close(release)
+			require.NoError(t, <-errs)
+			require.NoError(t, <-errs)
+
+			assert.Equal(t, tt.want, pipeline.names())
+		})
+	}
+}
+
 func TestCheckIsSaved(t *testing.T) {
 	ext := &testStorage{}
 	tr, pipeline, _, _ := newStoredTracker(t, ext)
@@ -529,7 +619,7 @@ func (f *fakeGitHub) takeCalls() []string {
 
 // newTestPoller returns a poller of the fake API, and what it logs from warnings on.
 func newTestPoller(t *testing.T, api *fakeGitHub, tr *tracker, clock *testClock) (*poller, *observer.ObservedLogs) {
-	client, err := github.NewClient(github.WithEnterpriseURLs(api.URL, api.URL))
+	client, err := newPollerClient(api.Client(), api.URL)
 	require.NoError(t, err)
 	core, observed := observer.New(zapcore.InfoLevel)
 	return newPoller(client, tr, 5*time.Minute, clock.now, zap.New(core)), observed
@@ -694,6 +784,14 @@ func TestPollRateLimit(t *testing.T) {
 		{name: "primary, reset is over", answer: limited(http.StatusTooManyRequests, `{}`, "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unix(-time.Second)), wait: time.Minute},
 		{name: "primary without a time", answer: limited(http.StatusForbidden, `{}`, "X-RateLimit-Remaining", "0"), wait: time.Minute},
 		{name: "secondary without a time", answer: limited(http.StatusForbidden, secondary), wait: time.Minute},
+		{name: "secondary with the primary limit's window", answer: limited(http.StatusForbidden, secondary, "X-RateLimit-Remaining", "4000", "X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(50*time.Minute).Unix(), 10)), wait: time.Minute},
+		{name: "secondary with Retry-After", answer: limited(http.StatusForbidden, secondary, "Retry-After", "90"), wait: 90 * time.Second},
+		{name: "unknown 429 with Retry-After", answer: limited(http.StatusTooManyRequests, `{}`, "Retry-After", "120"), wait: 2 * time.Minute},
+		{name: "unknown 429", answer: limited(http.StatusTooManyRequests, `{}`), wait: time.Minute},
+		{name: "unknown 403 with Retry-After", answer: limited(http.StatusForbidden, `{}`, "Retry-After", "120"), wait: 2 * time.Minute},
+		{name: "Retry-After comes before the reset", answer: limited(http.StatusForbidden, `{}`, "Retry-After", "120", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unix(20*time.Minute)), wait: 2 * time.Minute},
+		{name: "Retry-After is zero", answer: limited(http.StatusTooManyRequests, `{}`, "Retry-After", "0"), wait: time.Minute},
+		{name: "Retry-After isn't a number", answer: limited(http.StatusTooManyRequests, `{}`, "Retry-After", "soon", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", unix(20*time.Minute)), wait: 20 * time.Minute},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -727,16 +825,71 @@ func TestPollRateLimit(t *testing.T) {
 	}
 }
 
-// go-github measures Retry-After with the real clock, so this only looks at how
-// long the poller waits.
-func TestPollRetryAfter(t *testing.T) {
-	err := fmt.Errorf("wrapped: %w", &github.AbuseRateLimitError{RetryAfter: new(90 * time.Second)})
-	until, ok := rateLimitedUntil(err, eventTime)
-	assert.True(t, ok)
-	assert.Equal(t, eventTime.Add(90*time.Second), until)
+// Credentials that don't work for one run don't work for the others either.
+func TestPollUnauthorized(t *testing.T) {
+	unauthorized := func(w http.ResponseWriter) {
+		http.Error(w, `{"message": "Bad credentials"}`, http.StatusUnauthorized)
+	}
 
-	_, ok = rateLimitedUntil(errors.New("other"), eventTime)
-	assert.False(t, ok)
+	t.Run("all runs", func(t *testing.T) {
+		api := newFakeGitHub(t)
+		tr, _, clock := newTestTracker()
+		p, observed := newTestPoller(t, api, tr, clock)
+		for id := range int64(20) {
+			sendRun(t, tr, id+1, 1, "queued")
+			api.set(apiRun(id+1, "in_progress"))
+		}
+		api.setIntercept(func(w http.ResponseWriter, _ *http.Request) bool {
+			unauthorized(w)
+			return true
+		})
+		for i := range 2 {
+			p.checkAll(t.Context())
+			calls := len(api.takeCalls())
+			assert.Positive(t, calls, "every check tries again")
+			assert.LessOrEqual(t, calls, maxConcurrentCalls)
+			require.Equal(t, i+1, observed.Len(), "one warning per check")
+			assert.Equal(t, zapcore.WarnLevel, observed.All()[i].Level)
+		}
+
+		api.setIntercept(nil)
+		p.checkAll(t.Context())
+		assert.Len(t, api.takeCalls(), 40)
+		assert.Equal(t, 2, observed.Len())
+	})
+
+	t.Run("after an answer", func(t *testing.T) {
+		api := newFakeGitHub(t)
+		tr, pipeline, clock := newTestTracker()
+		p, observed := newTestPoller(t, api, tr, clock)
+		sendRun(t, tr, 1, 1, "queued")
+		sendRun(t, tr, 2, 1, "queued")
+		api.set(apiRun(1, "in_progress"))
+		api.set(apiRun(2, "in_progress"))
+		run1Done := make(chan struct{})
+		tr.send = func(ctx context.Context, ld plog.Logs) error {
+			defer close(run1Done)
+			return pipeline.send(ctx, ld)
+		}
+		api.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.PathValue("run") != "2" {
+				return false
+			}
+			<-run1Done
+			unauthorized(w)
+			return true
+		})
+
+		p.checkAll(t.Context())
+		assert.Equal(t, []string{eventRunStarted, eventRunStarted, eventRunProgress}, pipeline.names())
+		assert.Equal(t, 1, observed.Len())
+		api.takeCalls()
+
+		tr.send = pipeline.send
+		api.setIntercept(nil)
+		p.checkAll(t.Context())
+		assert.ElementsMatch(t, []string{"run 1", "jobs 1", "run 2", "jobs 2"}, api.takeCalls())
+	})
 }
 
 // The limit can be reached between two calls for the same run.
@@ -963,6 +1116,33 @@ func TestRunContinuesAtReset(t *testing.T) {
 	<-done
 }
 
+func TestCancelDuringRateLimit(t *testing.T) {
+	api := newFakeGitHub(t)
+	tr, _, clock := newTestTracker()
+	p, observed := newTestPoller(t, api, tr, clock)
+	sendRun(t, tr, 1, 1, "queued")
+	api.setIntercept(func(w http.ResponseWriter, _ *http.Request) bool {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.run(ctx)
+	}()
+	require.Eventually(t, func() bool { return observed.Len() == 1 }, 10*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		assert.Fail(t, "it waits for the reset")
+	}
+	assert.Len(t, api.takeCalls(), 1)
+}
+
 func TestNoPolling(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1010,6 +1190,20 @@ func TestUnknownAuthenticator(t *testing.T) {
 	if !assert.Error(t, err, "the server isn't running") {
 		_ = conn.Close()
 	}
+}
+
+func TestPortIsFreeAfterFailedStart(t *testing.T) {
+	gtr := newCICDEventsTestReceiver(t, nil, consumertest.NewNop())
+	gtr.cfg = newCICDEventsTestConfig(t)
+	server := &gtr.cfg.WebHook.ServerConfig
+	server.Auth = configoptional.Some(confighttp.AuthConfig{Config: configauth.Config{AuthenticatorID: authID}})
+
+	require.ErrorContains(t, gtr.Start(t.Context(), componenttest.NewNopHost()), "testauth")
+
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", server.NetAddr.Endpoint)
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+	require.NoError(t, gtr.Shutdown(t.Context()))
 }
 
 func TestShutdownDuringCheck(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -27,10 +28,12 @@ const (
 	// defaultRateLimitWait is how long no calls are made after a rate limit
 	// that doesn't say when it ends. GitHub asks for at least a minute.
 	defaultRateLimitWait = time.Minute
+
+	headerRetryAfter = "Retry-After"
 )
 
-// errPaused says that a call wasn't made because of a rate limit.
-var errPaused = errors.New("GitHub's rate limit is reached")
+// errStopped says that a call wasn't made because the check was stopped.
+var errStopped = errors.New("the check was stopped")
 
 // poller regularly checks all unfinished runs of the tracker with GitHub's API.
 type poller struct {
@@ -42,6 +45,8 @@ type poller struct {
 
 	// mu protects the fields below.
 	mu sync.Mutex
+	// stopped says that the current check makes no more calls.
+	stopped bool
 	// pausedUntil is when the rate limit ends that stopped the last check, or
 	// zero if none did.
 	pausedUntil time.Time
@@ -50,6 +55,20 @@ type poller struct {
 	checked map[runKey]struct{}
 	// started is when the current check started.
 	started time.Time
+}
+
+// newPollerClient returns a client for GitHub's API. The endpoint is the root of a
+// GitHub Enterprise server, or empty for github.com.
+func newPollerClient(httpClient *http.Client, endpoint string) (*github.Client, error) {
+	opts := []github.ClientOptionsFunc{
+		github.WithHTTPClient(httpClient),
+		// The poller pauses by itself.
+		github.WithDisableRateLimitCheck(),
+	}
+	if endpoint != "" {
+		opts = append(opts, github.WithEnterpriseURLs(endpoint, endpoint))
+	}
+	return github.NewClient(opts...)
 }
 
 func newPoller(client *github.Client, t *tracker, interval time.Duration, now func() time.Time, logger *zap.Logger) *poller {
@@ -99,7 +118,7 @@ func (p *poller) checkAll(ctx context.Context) {
 	slots := make(chan struct{}, maxConcurrentCalls)
 	for _, c := range p.unchecked() {
 		slots <- struct{}{}
-		if _, paused := p.paused(); paused || ctx.Err() != nil {
+		if p.isStopped() || ctx.Err() != nil {
 			break
 		}
 		wg.Go(func() {
@@ -126,6 +145,7 @@ func (p *poller) begin() bool {
 		p.checked = map[runKey]struct{}{}
 	}
 	p.pausedUntil = time.Time{}
+	p.stopped = false
 	return true
 }
 
@@ -162,9 +182,12 @@ func (p *poller) check(ctx context.Context, c runCheck) {
 	}
 
 	switch {
-	case errors.Is(err, errPaused):
+	case errors.Is(err, errStopped):
 		return
-	case isNotFound(err):
+	case hasStatus(err, http.StatusUnauthorized):
+		p.stop(err)
+		return
+	case hasStatus(err, http.StatusNotFound):
 		logger.Warn("GitHub's API doesn't know this workflow run, or the credentials give no access to it; it's no longer asked about the run", zap.Error(err))
 		p.tracker.stopPolling(c.Key)
 	case err != nil:
@@ -194,8 +217,8 @@ func (p *poller) fetch(ctx context.Context, c runCheck) (*github.WorkflowRun, []
 	var jobs []*github.WorkflowJob
 	opts := &github.ListOptions{PerPage: jobsPerPage}
 	for {
-		if _, paused := p.paused(); paused {
-			return nil, nil, errPaused
+		if p.isStopped() {
+			return nil, nil, errStopped
 		}
 		page, resp, err := p.client.Actions.ListWorkflowJobsAttempt(ctx, c.Owner, c.Repo, c.Key.RunID, int64(c.Key.Attempt), opts)
 		if err != nil {
@@ -220,6 +243,23 @@ func (p *poller) paused() (time.Time, bool) {
 	return p.pausedUntil, !p.pausedUntil.IsZero()
 }
 
+func (p *poller) isStopped() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stopped
+}
+
+// stop stops the current check, because GitHub doesn't accept the credentials,
+// which are the same for all runs. The next check starts at its usual time.
+func (p *poller) stop(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.stopped {
+		p.logger.Warn("GitHub's API doesn't accept the credentials, trying again at the next check", zap.Error(err))
+	}
+	p.stopped = true
+}
+
 // pause stops the current check until the given time. Calls that are already
 // running can lead to further pauses, but only the first is logged.
 func (p *poller) pause(until time.Time, err error) {
@@ -232,18 +272,33 @@ func (p *poller) pause(until time.Time, err error) {
 	if until.After(p.pausedUntil) {
 		p.pausedUntil = until
 	}
+	p.stopped = true
 }
 
 // rateLimitedUntil returns when calls are allowed again, or false if the error
-// isn't about a rate limit.
+// isn't about a rate limit. It reads the headers itself, because go-github doesn't
+// recognize every limit, and can take the reset of the primary limit for the one of
+// a secondary limit.
 func rateLimitedUntil(err error, now time.Time) (time.Time, bool) {
-	var until time.Time
+	var resp *http.Response
 	if primary, ok := errors.AsType[*github.RateLimitError](err); ok {
-		until = primary.Rate.Reset.Time
+		resp = primary.Response
 	} else if secondary, ok := errors.AsType[*github.AbuseRateLimitError](err); ok {
-		until = now.Add(secondary.GetRetryAfter())
+		resp = secondary.Response
+	} else if other, ok := errors.AsType[*github.ErrorResponse](err); ok &&
+		(other.Response.StatusCode == http.StatusTooManyRequests ||
+			other.Response.StatusCode == http.StatusForbidden && other.Response.Header.Get(headerRetryAfter) != "") {
+		resp = other.Response
 	} else {
 		return time.Time{}, false
+	}
+
+	var until time.Time
+	if seconds, err := strconv.Atoi(resp.Header.Get(headerRetryAfter)); err == nil {
+		until = now.Add(time.Duration(seconds) * time.Second)
+	} else if reset, err := strconv.ParseInt(resp.Header.Get(github.HeaderRateReset), 10, 64); err == nil &&
+		resp.Header.Get(github.HeaderRateRemaining) == "0" {
+		until = time.Unix(reset, 0)
 	}
 	if !until.After(now) {
 		// There is no time, or the clocks differ.
@@ -252,7 +307,7 @@ func rateLimitedUntil(err error, now time.Time) (time.Time, bool) {
 	return until, true
 }
 
-func isNotFound(err error) bool {
+func hasStatus(err error, status int) bool {
 	resp, ok := errors.AsType[*github.ErrorResponse](err)
-	return ok && resp.Response.StatusCode == http.StatusNotFound
+	return ok && resp.Response.StatusCode == status
 }

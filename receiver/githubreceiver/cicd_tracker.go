@@ -279,13 +279,17 @@ func (t *tracker) unfinished() []runCheck {
 // applyCheck sends the events that an answer of GitHub's API leads to. The jobs
 // must be all that GitHub lists for the run attempt. If a webhook came for the run
 // or a job since the check was created, the answer may be older, so nothing
-// changes for that one. A refused event doesn't stop the others.
+// changes for that one. A refused event doesn't stop the others, but the end of the
+// context does.
 func (t *tracker) applyCheck(ctx context.Context, c runCheck, run *github.WorkflowRun, jobs []*github.WorkflowJob) error {
 	entry := t.lockKnownEntry(c.Key)
 	if entry == nil {
 		return nil
 	}
 	defer t.releaseEntry(entry)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var phase eventPhase
 	send := false
@@ -307,6 +311,9 @@ func (t *tracker) applyCheck(ctx context.Context, c runCheck, run *github.Workfl
 	}
 	listed := make(map[int64]struct{}, len(jobs))
 	for _, job := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
 		id := job.GetID()
 		if id == 0 || int(job.GetRunAttempt()) != c.Key.Attempt {
 			continue
@@ -318,9 +325,14 @@ func (t *tracker) applyCheck(ctx context.Context, c runCheck, run *github.Workfl
 		listed[id] = struct{}{}
 		errs = append(errs, t.applyJob(ctx, entry, c, job))
 	}
-	entry.countMissing(c, listed, isCompleted(run.GetStatus()))
-	if send && phase == phaseEnded {
-		errs = append(errs, sendRun())
+	if err := ctx.Err(); err != nil {
+		// Not all jobs were looked at, so none can be missing.
+		errs = append(errs, err)
+	} else {
+		entry.countMissing(c, listed, isCompleted(run.GetStatus()))
+		if send && phase == phaseEnded {
+			errs = append(errs, sendRun())
+		}
 	}
 
 	// The events of this check don't make the next heartbeat unnecessary.
