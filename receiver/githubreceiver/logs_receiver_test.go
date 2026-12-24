@@ -64,7 +64,9 @@ func postWebhook(t *testing.T, url, eventType string, event any) int {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Event", eventType)
 
-	client := http.Client{Timeout: 10 * time.Second}
+	// A connection that is kept alive could still lead to a receiver that was shut
+	// down, after another one was started on the same port.
+	client := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
