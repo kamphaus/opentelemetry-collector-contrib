@@ -290,8 +290,8 @@ Limits of the setup:
 - **No data streams** (\*). They don't allow a document to be replaced.
 - **An outage of Data Prepper can leave a finished span "In progress" forever**
   (\*), if it lasts more than 5 minutes or the Collector stops during it. The
-  Collector then loses the final span. The connector's README describes
-  [a safer setup](../../README.md#backends-and-pipelines).
+  Collector then loses the final span. The connector's README explains
+  [why this happens and what helps](../../README.md#lost-final-spans).
 - **One queue consumer** limits how much the Collector can send (\*). The demo isn't
   made for high volume, or for several Collectors.
 - **Classic service map only** (\*). The newer APM service map in Data Prepper counts

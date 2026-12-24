@@ -359,7 +359,7 @@ Final spans go first, in a separate call, and failed snapshots have their own
 retry backoff, so a rejected snapshot can't make a final span fail. A backend
 that is slow to accept a snapshot delays other final spans, but the connector
 loses none. The exporter behind it can, see
-[Backends and pipelines](#backends-and-pipelines).
+[Lost final spans](#lost-final-spans).
 
 ### Backends and pipelines
 
@@ -448,23 +448,60 @@ A snapshot can replace a span that was already final, for example in these cases
 The second final span, abandoned or rebuilt, is emitted in these cases without the
 option too. Only the snapshot before it is new.
 
-A finished span can also **stay in progress in the backend forever**, if its final
-span is lost or overtaken after the connector handed it over. Without the option,
-a lost span would be missing instead. Neither the connector nor the patched
-Dashboards of the [demo](demo/partial-spans/README.md) corrects this. It happens
-when:
+The final span can also be lost or overtaken on its way to the backend, see the
+next section.
+
+### Lost final spans
+
+A finished or abandoned span can **stay in progress in the backend forever**. The
+backend shows the last version of the span that it received. If the final span
+doesn't arrive, or an older snapshot arrives after it, that version is a snapshot.
+Without the option, a lost span is missing. With it, the backend shows something
+false.
+
+The connector doesn't correct this. Once the next component accepts the final
+span, the connector considers it delivered and never sends it again. If the
+exporter has a queue, accepted only means that the span is in the queue.
+
+The final span is **lost** when:
 
 - the exporter has a queue and gives up on the final span, by default after 5
   minutes of retries (tested with a shorter limit);
 - the collector stops during an outage while the final span is in a queue in
   memory (not tested);
-- the collector restarts during an outage and the queue is stored. The exporter
-  then puts the request that it was sending behind the others. If that is a
-  snapshot, it arrives after the final span (tested);
 - a processor such as `batch` accepted the final span, but its export failed (not
   tested);
 - the backend permanently rejects the final span, with or without a queue (not
   tested).
+
+It is **overtaken** when:
+
+- the collector restarts during an outage and the queue is stored. The exporter
+  then puts the request that it was sending behind the others. If that is a
+  snapshot, it arrives after the final span (tested);
+- the exporter's queue has several consumers, which is the default, and one sends
+  the final span before another has sent the snapshot (not tested).
+
+`abandoned_timeout` doesn't help. It detects that the CI/CD system went silent,
+but here the connector already sent the final span, and only the backend doesn't
+have it. The only hint in the backend is a `cicd.span.last_seen` that gets older
+and older. A job that crashed looks the same until it is declared abandoned.
+
+To avoid most of these cases, use the setup without a queue from
+[Backends and pipelines](#backends-and-pipelines). The connector then sees each
+temporary failure, and sends the final span again itself. A permanent rejection
+can still leave the span in progress.
+
+Two rules outside of the connector would help too. The
+[demo](demo/partial-spans/README.md) has neither:
+
+- The backend never replaces a finished span with a snapshot. This solves
+  overtaken spans, but not lost ones.
+- The backend or its user interface stops showing a span as in progress when its
+  last-seen time is too old. This covers both, but someone has to choose the limit.
+
+A convention for partial spans would have to say which version of a span wins, and
+how long an in-progress span can be believed.
 
 ## What a rebuilt span lacks
 
