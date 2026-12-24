@@ -35,6 +35,7 @@ resourceLogs:
             flags: 1
             observedTimeUnixNano: "1744838100000000000"
             severityNumber: 5
+            severityText: DEBUG
             spanId: aba151af7cfbcf0f
             timeUnixNano: "1744838100000000000"
             traceId: 731ec8a47fd7450f753a812a4a8aa5a0

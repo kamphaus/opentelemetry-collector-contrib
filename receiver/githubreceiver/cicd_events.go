@@ -188,6 +188,7 @@ func newEvent(traceID pcommon.TraceID, spanID pcommon.SpanID, now time.Time) plo
 	lr.SetSpanID(spanID)
 	lr.SetFlags(plog.DefaultLogRecordFlags.WithIsSampled(true))
 	lr.SetSeverityNumber(plog.SeverityNumberDebug)
+	lr.SetSeverityText("DEBUG")
 	lr.SetTimestamp(pcommon.NewTimestampFromTime(now))
 	lr.SetObservedTimestamp(pcommon.NewTimestampFromTime(now))
 	return lr
