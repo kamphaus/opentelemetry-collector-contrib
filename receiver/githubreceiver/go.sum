@@ -232,8 +232,8 @@ go.opentelemetry.io/collector/extension/extensionmiddleware/extensionmiddlewaret
 go.opentelemetry.io/collector/extension/extensionmiddleware/extensionmiddlewaretest v0.166.0/go.mod h1:pZNiZ4tzl0ydJPWIEoq41mlYSjFoqCwOCqNKXTFHrpM=
 go.opentelemetry.io/collector/extension/extensiontest v0.166.1-0.20261126161120-4c6c46bf6bc6 h1:fCiaLdlFv11fv8szEeHOKcg4Awj2kopIduNH9E2UcCw=
 go.opentelemetry.io/collector/extension/extensiontest v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:mfLT4roVoebYXn+0Tq63l6Bv3/XvxPnBZEPZm0h0lz8=
-go.opentelemetry.io/collector/extension/xextension v0.166.0 h1:sei9SR4jGMedNxfLD6l136GKUAM8C3K3vURUC7KfSWQ=
-go.opentelemetry.io/collector/extension/xextension v0.166.0/go.mod h1:omfhK4VhJkL/elEZCJWRAegvv2/qvxbqmkKQWuH8G28=
+go.opentelemetry.io/collector/extension/xextension v0.166.1-0.20261126161120-4c6c46bf6bc6 h1:fSE1npkqBqMGTK+mqxkMpy23KNF9HhD4XzWihPS/sI8=
+go.opentelemetry.io/collector/extension/xextension v0.166.1-0.20261126161120-4c6c46bf6bc6/go.mod h1:omfhK4VhJkL/elEZCJWRAegvv2/qvxbqmkKQWuH8G28=
 go.opentelemetry.io/collector/extension/zpagesextension v0.166.0 h1:RWldj4W7amO1+HvDNYsS3lrooExuEXn+SChRr6AcNOU=
 go.opentelemetry.io/collector/extension/zpagesextension v0.166.0/go.mod h1:JZfhMF895+tGT3zM34xI20oAIZkmnlIpW20IDFAatNU=
 go.opentelemetry.io/collector/featuregate v1.72.1-0.20261126161120-4c6c46bf6bc6 h1:dNWHQvLKBxlOqNJ/tFbBtXMAnrBxEb1rDNW64IHIiio=

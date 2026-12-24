@@ -104,6 +104,31 @@ func (gtr *githubTracesReceiver) Start(ctx context.Context, host component.Host)
 		gtr.logger.Warn("webhook.cicd_events is enabled, but there is no logs pipeline for this receiver; no CI/CD events are sent")
 	}
 
+	if err := gtr.openStorage(ctx, host); err != nil {
+		return err
+	}
+	if err := gtr.startServer(ctx, host); err != nil {
+		return errors.Join(err, gtr.tracker.store.close(ctx))
+	}
+	return nil
+}
+
+// openStorage loads the open runs from the storage extension, if CI/CD events
+// are sent and one is configured.
+func (gtr *githubTracesReceiver) openStorage(ctx context.Context, host component.Host) error {
+	storageID := gtr.cfg.WebHook.CICDEvents.Storage
+	if !gtr.sendsCICDEvents() || storageID == nil {
+		return nil
+	}
+	store, err := newEventStore(ctx, host, *storageID, gtr.settings.ID, gtr.logger)
+	if err != nil {
+		return fmt.Errorf("webhook.cicd_events.storage: %w", err)
+	}
+	gtr.tracker.useStore(ctx, store)
+	return nil
+}
+
+func (gtr *githubTracesReceiver) startServer(ctx context.Context, host component.Host) error {
 	// create listener from config
 	ln, err := gtr.cfg.WebHook.ServerConfig.ToListener(ctx)
 	if err != nil {
@@ -136,15 +161,17 @@ func (gtr *githubTracesReceiver) Start(ctx context.Context, host component.Host)
 	return nil
 }
 
-func (gtr *githubTracesReceiver) Shutdown(_ context.Context) error {
+func (gtr *githubTracesReceiver) Shutdown(ctx context.Context) error {
+	var err error
 	// server must exist to be closed.
-	if gtr.server == nil {
-		return nil
+	if gtr.server != nil {
+		err = gtr.server.Close()
+		gtr.shutdownWG.Wait()
 	}
 
-	err := gtr.server.Close()
-	gtr.shutdownWG.Wait()
-	return err
+	// A webhook that is still being handled can't save its changes any more. That
+	// is logged, and at worst its event is sent again after the next start.
+	return errors.Join(err, gtr.tracker.store.close(ctx))
 }
 
 // handleReq handles incoming request sent to the webhook endpoint. On success

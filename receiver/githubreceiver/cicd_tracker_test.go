@@ -364,7 +364,8 @@ func TestFinishedRunStaysForAnHour(t *testing.T) {
 	tr, pipeline, clock := newTestTracker()
 	key := runKey{RunID: 1, Attempt: 1}
 	sendRun(t, tr, 1, 1, "completed")
-	assert.Equal(t, eventTime, tr.entries[key].Finished)
+	entry := tr.entries[key]
+	assert.Equal(t, eventTime, entry.Finished)
 
 	clock.advance(time.Hour - time.Nanosecond)
 	sendRun(t, tr, 1, 1, "in_progress")
@@ -375,6 +376,7 @@ func TestFinishedRunStaysForAnHour(t *testing.T) {
 	sendRun(t, tr, 2, 1, "in_progress")
 	assert.NotContains(t, tr.entries, key)
 	assert.Len(t, tr.entries, 1)
+	assert.True(t, entry.removed, "whoever waits for the entry must notice")
 }
 
 func TestRunIsFinishedWithItsJobs(t *testing.T) {
@@ -418,30 +420,84 @@ func TestEntryRemovedAfter35Days(t *testing.T) {
 	assert.Len(t, tr.entries, 1)
 }
 
-// An old entry that is in use stays, and the one who waits for an entry that is
-// removed meanwhile gets a new one.
-func TestRemoveEntryInUse(t *testing.T) {
+// The webhook that finds its own entry too old gets a new one.
+func TestOldEntryIsNotReused(t *testing.T) {
+	tests := []struct {
+		name   string
+		status string
+		age    time.Duration
+		want   []string
+	}{
+		{name: "finished", status: "completed", age: time.Hour, want: []string{eventRunEnded, eventRunStarted}},
+		{name: "open", status: "queued", age: 35 * 24 * time.Hour, want: []string{eventRunStarted, eventRunStarted}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr, pipeline, clock := newTestTracker()
+			key := runKey{RunID: 1, Attempt: 1}
+			sendRun(t, tr, 1, 1, tt.status)
+			entry := tr.entries[key]
+			clock.advance(tt.age)
+
+			sendRun(t, tr, 1, 1, "in_progress")
+
+			assert.Equal(t, tt.want, pipeline.names())
+			assert.True(t, entry.removed)
+			assert.NotSame(t, entry, tr.entries[key])
+			assert.Equal(t, clock.now(), tr.entries[key].Added)
+		})
+	}
+}
+
+func TestOldEntryInUseStays(t *testing.T) {
 	tr, _, clock := newTestTracker()
 	key := runKey{RunID: 1, Attempt: 1}
 	sendRun(t, tr, 1, 1, "queued")
 	entry := tr.entries[key]
+	clock.advance(35 * 24 * time.Hour)
 
 	entry.mu.Lock()
-	clock.advance(35 * 24 * time.Hour)
 	sendRun(t, tr, 2, 1, "queued")
 	assert.Same(t, entry, tr.entries[key])
+	assert.False(t, entry.removed)
+	entry.mu.Unlock()
 
-	locked := make(chan *runEntry)
+	sendRun(t, tr, 2, 1, "queued")
+	assert.NotContains(t, tr.entries, key)
+}
+
+// Whoever waits for an entry that is removed meanwhile gets a new one.
+func TestRemoveEntryWhileWaiting(t *testing.T) {
+	tr, _, clock := newTestTracker()
+	key := runKey{RunID: 1, Attempt: 1}
+	sendRun(t, tr, 1, 1, "queued")
+	entry := tr.entries[key]
+	entry.mu.Lock()
+
+	// getOrAdd asks for the time while it holds the tracker's mutex. Once that
+	// mutex is free again, the goroutine has the old entry.
+	inGetOrAdd := make(chan struct{})
+	var once sync.Once
+	tr.now = func() time.Time {
+		once.Do(func() { close(inGetOrAdd) })
+		return clock.now()
+	}
+	locked := make(chan *runEntry, 1)
 	go func() {
-		e := tr.lockEntry(key, testRepo(), testResource("repo"))
+		e := tr.lockEntry(t.Context(), key, testRepo(), testResource("repo"))
 		e.mu.Unlock()
 		locked <- e
 	}()
+	<-inGetOrAdd
 	tr.mu.Lock()
-	entry.removed = true
-	delete(tr.entries, key)
+	assert.Same(t, entry, tr.entries[key])
 	tr.mu.Unlock()
+
+	// The entry isn't old, so only the mark tells the goroutine that it's gone.
+	tr.removeEntry(t.Context(), entry)
 	entry.mu.Unlock()
 
-	assert.NotSame(t, entry, <-locked)
+	got := <-locked
+	assert.NotSame(t, entry, got)
+	assert.Same(t, got, tr.entries[key])
 }
