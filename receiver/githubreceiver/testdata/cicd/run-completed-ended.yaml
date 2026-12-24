@@ -1,0 +1,80 @@
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: otel-collector
+        - key: github.repository.custom_properties.team_name
+          value:
+            stringValue: open-telemetry
+        - key: vcs.repository.name
+          value:
+            stringValue: open-telemetry-otel-collector
+        - key: vcs.provider.name
+          value:
+            stringValue: github
+        - key: vcs.ref.head.name
+          value:
+            stringValue: renovate/major-tool-deps
+        - key: vcs.ref.head.revision
+          value:
+            stringValue: 6077d805b0fc49f65e6dbaefc2d1fc9b4f92aa4e
+        - key: cicd.pipeline.name
+          value:
+            stringValue: build-and-test
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "14460881260"
+        - key: cicd.pipeline.run.url.full
+          value:
+            stringValue: https://github.com/open-telemetry/open-telemetry-otel-collector/actions/runs/14460881260
+    scopeLogs:
+      - logRecords:
+          - attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: build-and-test
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: none
+              - key: cicd.pipeline.run.sender.login
+                value:
+                  stringValue: renovate[bot]
+              - key: cicd.pipeline.run.previous_attempt.url.full
+                value:
+                  stringValue: https://github.com/open-telemetry/open-telemetry-otel-collector/actions/runs/14460881260/attempts/12
+              - key: github.reference.workflow.go-build.path
+                value:
+                  stringValue: open-telemetry/shared-workflows/.github/workflows/Go-Build.yml@main
+              - key: github.reference.workflow.go-build.revision
+                value:
+                  stringValue: 0123456789abcdef0123456789abcdef01234567
+              - key: github.reference.workflow.go-build.version
+                value:
+                  stringValue: refs/heads/main
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1744837733000000000"
+              - key: cicd.pipeline.result
+                value:
+                  stringValue: failure
+              - key: error.type
+                value:
+                  stringValue: failure
+              - key: otel.status_code
+                value:
+                  stringValue: ERROR
+              - key: otel.status_description
+                value:
+                  stringValue: failure
+            body: {}
+            eventName: cicd.server.pipeline.run.ended
+            flags: 1
+            observedTimeUnixNano: "1744838100000000000"
+            severityNumber: 5
+            spanId: aba151af7cfbcf0f
+            timeUnixNano: "1744837827000000000"
+            traceId: 731ec8a47fd7450f753a812a4a8aa5a0
+        scope:
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver
+          version: 1.2.3

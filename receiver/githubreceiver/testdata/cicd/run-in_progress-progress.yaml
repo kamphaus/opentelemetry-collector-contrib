@@ -1,0 +1,47 @@
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: otel-collector
+        - key: github.repository.custom_properties.team_name
+          value:
+            stringValue: open-telemetry
+        - key: vcs.repository.name
+          value:
+            stringValue: open-telemetry-otel-collector
+        - key: vcs.provider.name
+          value:
+            stringValue: github
+        - key: vcs.ref.head.name
+          value:
+            stringValue: renovate/major-tool-deps
+        - key: vcs.ref.head.revision
+          value:
+            stringValue: 6077d805b0fc49f65e6dbaefc2d1fc9b4f92aa4e
+        - key: cicd.pipeline.name
+          value:
+            stringValue: build-and-test
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "14460881260"
+        - key: cicd.pipeline.run.url.full
+          value:
+            stringValue: https://github.com/open-telemetry/open-telemetry-otel-collector/actions/runs/14460881260
+    scopeLogs:
+      - logRecords:
+          - attributes:
+              - key: cicd.pipeline.run.state
+                value:
+                  stringValue: executing
+            body: {}
+            eventName: cicd.server.pipeline.run.progress
+            flags: 1
+            observedTimeUnixNano: "1744838100000000000"
+            severityNumber: 5
+            spanId: aba151af7cfbcf0f
+            timeUnixNano: "1744838100000000000"
+            traceId: 731ec8a47fd7450f753a812a4a8aa5a0
+        scope:
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver
+          version: 1.2.3

@@ -1,0 +1,71 @@
+resourceLogs:
+  - resource:
+      attributes:
+        - key: service.name
+          value:
+            stringValue: otel-collector
+        - key: github.repository.custom_properties.team_name
+          value:
+            stringValue: open-telemetry
+        - key: vcs.repository.name
+          value:
+            stringValue: open-telemetry-otel-collector
+        - key: vcs.provider.name
+          value:
+            stringValue: github
+        - key: vcs.ref.head.name
+          value:
+            stringValue: renovate/major-tool-deps
+        - key: vcs.ref.head.revision
+          value:
+            stringValue: 6077d805b0fc49f65e6dbaefc2d1fc9b4f92aa4e
+        - key: cicd.pipeline.name
+          value:
+            stringValue: build-and-test
+        - key: cicd.pipeline.run.id
+          value:
+            stringValue: "14460881260"
+        - key: cicd.pipeline.run.url.full
+          value:
+            stringValue: https://github.com/open-telemetry/open-telemetry-otel-collector/actions/runs/14460881260
+    scopeLogs:
+      - logRecords:
+          - attributes:
+              - key: cicd.span.name
+                value:
+                  stringValue: build
+              - key: cicd.span.parent.id
+                value:
+                  stringValue: aba151af7cfbcf0f
+              - key: otel.span.parent.origin
+                value:
+                  stringValue: local
+              - key: cicd.pipeline.task.name
+                value:
+                  stringValue: build
+              - key: cicd.pipeline.task.run.id
+                value:
+                  stringValue: "40685651300"
+              - key: cicd.pipeline.task.run.url.full
+                value:
+                  stringValue: https://github.com/open-telemetry/open-telemetry-otel-collector/actions/runs/14460881260/job/40685651300
+              - key: cicd.pipeline.task.run.sender.login
+                value:
+                  stringValue: renovate[bot]
+              - key: cicd.span.start_time
+                value:
+                  intValue: "1744837826000000000"
+              - key: cicd.pipeline.task.run.result
+                value:
+                  stringValue: skip
+            body: {}
+            eventName: cicd.pipeline.task.ended
+            flags: 1
+            observedTimeUnixNano: "1744838100000000000"
+            severityNumber: 5
+            spanId: dbaff2f65796a0cc
+            timeUnixNano: "1744837826000000000"
+            traceId: 731ec8a47fd7450f753a812a4a8aa5a0
+        scope:
+          name: github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver
+          version: 1.2.3

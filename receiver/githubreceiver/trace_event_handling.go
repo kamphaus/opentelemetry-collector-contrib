@@ -163,14 +163,7 @@ func (gtr *githubTracesReceiver) createRootSpan(
 	span.SetStartTimestamp(pcommon.NewTimestampFromTime(startTime))
 	span.SetEndTimestamp(pcommon.NewTimestampFromTime(endTime))
 
-	switch strings.ToLower(event.WorkflowRun.GetConclusion()) {
-	case "success":
-		span.Status().SetCode(ptrace.StatusCodeOk)
-	case "failure":
-		span.Status().SetCode(ptrace.StatusCodeError)
-	default:
-		span.Status().SetCode(ptrace.StatusCodeUnset)
-	}
+	span.Status().SetCode(conclusionStatus(event.GetWorkflowRun().GetConclusion()))
 
 	span.Status().SetMessage(event.GetWorkflowRun().GetConclusion())
 
@@ -215,34 +208,14 @@ func (gtr *githubTracesReceiver) createParentSpan(
 		return pcommon.SpanID{}, fmt.Errorf("failed to generate parent span ID: %w", err)
 	}
 
-	var jobSpanID pcommon.SpanID
-	if metadata.ReceiverGithubreceiverUseCheckRunIDFeatureGate.IsEnabled() {
-		checkRunID := event.GetWorkflowJob().GetID()
-		if checkRunID == 0 {
-			return pcommon.SpanID{}, fmt.Errorf(
-				"failed to derive job parent span ID; workflow_job.id is missing for: repo=%q job=%q run_id=%d run_attempt=%d",
-				event.GetRepo().GetFullName(),
-				event.GetWorkflowJob().GetName(),
-				event.GetWorkflowJob().GetRunID(),
-				event.GetWorkflowJob().GetRunAttempt(),
-			)
-		}
-		input := fmt.Sprintf("%d-j", checkRunID)
-		jobSpanID, err = newSpanIDFromCheckRun(input)
-	} else {
-		jobSpanID, err = newJobSpanID(
-			event.GetWorkflowJob().GetRunID(),
-			int(event.GetWorkflowJob().GetRunAttempt()),
-			event.GetWorkflowJob().GetName(),
-		)
-	}
+	spanID, err := jobSpanID(event.GetWorkflowJob(), event.GetRepo().GetFullName())
 	if err != nil {
-		return pcommon.SpanID{}, fmt.Errorf("failed to generate job span ID: %w", err)
+		return pcommon.SpanID{}, err
 	}
 
 	span.SetTraceID(traceID)
 	span.SetParentSpanID(parentSpanID)
-	span.SetSpanID(jobSpanID)
+	span.SetSpanID(spanID)
 	span.SetName(event.GetWorkflowJob().GetName())
 	span.SetKind(ptrace.SpanKindInternal)
 
@@ -250,14 +223,7 @@ func (gtr *githubTracesReceiver) createParentSpan(
 	span.SetStartTimestamp(pcommon.NewTimestampFromTime(startTime))
 	span.SetEndTimestamp(pcommon.NewTimestampFromTime(endTime))
 
-	switch strings.ToLower(event.WorkflowJob.GetConclusion()) {
-	case "success":
-		span.Status().SetCode(ptrace.StatusCodeOk)
-	case "failure":
-		span.Status().SetCode(ptrace.StatusCodeError)
-	default:
-		span.Status().SetCode(ptrace.StatusCodeUnset)
-	}
+	span.Status().SetCode(conclusionStatus(event.GetWorkflowJob().GetConclusion()))
 
 	span.Status().SetMessage(event.GetWorkflowJob().GetConclusion())
 
@@ -269,7 +235,46 @@ func (gtr *githubTracesReceiver) createParentSpan(
 		spanEvent.Attributes().PutStr("event.payload", string(rawPayload))
 	}
 
-	return jobSpanID, nil
+	return spanID, nil
+}
+
+// jobSpanID returns the span ID of a workflow job. The feature gate
+// receiver.githubreceiver.UseCheckRunID decides what it is derived from.
+func jobSpanID(job *github.WorkflowJob, repoFullName string) (pcommon.SpanID, error) {
+	var spanID pcommon.SpanID
+	var err error
+	if metadata.ReceiverGithubreceiverUseCheckRunIDFeatureGate.IsEnabled() {
+		checkRunID := job.GetID()
+		if checkRunID == 0 {
+			return pcommon.SpanID{}, fmt.Errorf(
+				"failed to derive job parent span ID; workflow_job.id is missing for: repo=%q job=%q run_id=%d run_attempt=%d",
+				repoFullName,
+				job.GetName(),
+				job.GetRunID(),
+				job.GetRunAttempt(),
+			)
+		}
+		input := fmt.Sprintf("%d-j", checkRunID)
+		spanID, err = newSpanIDFromCheckRun(input)
+	} else {
+		spanID, err = newJobSpanID(job.GetRunID(), int(job.GetRunAttempt()), job.GetName())
+	}
+	if err != nil {
+		return pcommon.SpanID{}, fmt.Errorf("failed to generate job span ID: %w", err)
+	}
+	return spanID, nil
+}
+
+// conclusionStatus returns the status code of a run or job with the conclusion.
+func conclusionStatus(conclusion string) ptrace.StatusCode {
+	switch strings.ToLower(conclusion) {
+	case "success":
+		return ptrace.StatusCodeOk
+	case "failure":
+		return ptrace.StatusCodeError
+	default:
+		return ptrace.StatusCodeUnset
+	}
 }
 
 // newJobSpanID creates a deterministic Job Span ID based on the provided runID,
