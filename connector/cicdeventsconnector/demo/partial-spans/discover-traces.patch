@@ -1,3 +1,75 @@
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.test.tsx
+index aca52beb..2fa4d282 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.test.tsx
+@@ -8,12 +8,15 @@ import { render, fireEvent } from '@testing-library/react';
+ import { TraceServiceFlow } from './trace_service_flow';
+ import { ServiceFlowHit } from './trace_service_flow_transform';
+ 
++const mockMap = jest.fn();
++
+ jest.mock('@osd/apm-topology', () => ({
+   getDependencyIconKey: (type: string, system?: string) => `Dependency::${system || type}`,
+   MetricsCardNode: () => null,
+   VolumeEdge: () => null,
+   CelestialMap: (props: any) => {
+     const nodes = props.map?.root?.nodes ?? [];
++    mockMap(props.map);
+     return (
+       <div
+         data-test-subj="celestial-map"
+@@ -80,6 +83,22 @@ describe('TraceServiceFlow', () => {
+     expect(onFilterService).toHaveBeenCalledWith('frontend');
+   });
+ 
++  it('only hands over a new map, which re-centers the view, when its content changed', () => {
++    const latestMap = () => mockMap.mock.calls[mockMap.mock.calls.length - 1][0];
++    const { rerender } = render(<TraceServiceFlow hits={hits} />);
++    const first = latestMap();
++
++    rerender(<TraceServiceFlow hits={hits.map((hit) => ({ ...hit }))} />);
++    expect(latestMap()).toBe(first);
++
++    rerender(
++      <TraceServiceFlow
++        hits={[...hits, { spanId: 'c', parentSpanId: 'a', serviceName: 'payment' }]}
++      />
++    );
++    expect(latestMap().root.nodes).toHaveLength(3);
++  });
++
+   it('renders an empty prompt when there are no services', () => {
+     const { container, queryByTestId } = render(<TraceServiceFlow hits={[]} />);
+     expect(queryByTestId('celestial-map')).toBeNull();
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.tsx
+index ce389ee3..96fa5bdc 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow.tsx
+@@ -5,6 +5,7 @@
+ 
+ import React, { useEffect, useMemo, useRef, useState } from 'react';
+ import { EuiEmptyPrompt } from '@elastic/eui';
++import { isEqual } from 'lodash';
+ import { i18n } from '@osd/i18n';
+ // @ts-expect-error TS7016 @osd/apm-topology ships without consumer-resolvable types here
+ import { CelestialMap, MetricsCardNode, VolumeEdge } from '@osd/apm-topology';
+@@ -57,10 +58,15 @@ export const TraceServiceFlow: React.FC<TraceServiceFlowProps> = ({
+   traceDependencies,
+   showMinimap = true,
+ }) => {
+-  const { map } = useMemo(
++  const { map: latestMap } = useMemo(
+     () => spansToServiceFlow(hits, colorMap, traceDependencies),
+     [hits, colorMap, traceDependencies]
+   );
++  // A new map object re-centers the view and undoes moved nodes. Auto refresh brings new hits
++  // each time, but the map seldom changes.
++  const mapRef = useRef(latestMap);
++  if (!isEqual(mapRef.current, latestMap)) mapRef.current = latestMap;
++  const map = mapRef.current;
+ 
+   // Highlight the filtered service via node data (not selectedNodeId, which
+   // would camera-focus a single node and chop the rest of the graph).
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts
 index 024d22ad..28cb29a8 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/services/trace_service_flow_transform.test.ts
@@ -106,6 +178,290 @@ index 4e67bd09..4ac8dcec 100644
            },
          ],
        },
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.test.tsx
+index a13c3448..63b241b9 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.test.tsx
+@@ -5,9 +5,16 @@
+ 
+ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+ import '@testing-library/jest-dom';
++import { BehaviorSubject } from 'rxjs';
+ import { TraceTopNavMenu } from './top_nav_buttons';
+ 
+ const mockSetBreadcrumbs = jest.fn();
++const mockRefreshInterval$ = new BehaviorSubject({ pause: true, value: 0 });
++const mockTimefilter = {
++  getRefreshInterval: () => mockRefreshInterval$.value,
++  getRefreshIntervalUpdate$: () => mockRefreshInterval$,
++  setRefreshInterval: jest.fn((interval) => mockRefreshInterval$.next(interval)),
++};
+ 
+ jest.mock('../../../../../../../opensearch_dashboards_react/public', () => ({
+   useOpenSearchDashboards: () => ({
+@@ -15,6 +22,7 @@ jest.mock('../../../../../../../opensearch_dashboards_react/public', () => ({
+       chrome: {
+         setBreadcrumbs: mockSetBreadcrumbs,
+       },
++      data: { query: { timefilter: { timefilter: mockTimefilter } } },
+     },
+   }),
+ }));
+@@ -182,6 +190,69 @@ describe('TraceTopNavMenu', () => {
+     expect(mockSetMenuMountPoint).not.toHaveBeenCalled();
+   });
+ 
++  describe('auto refresh', () => {
++    beforeEach(() => mockRefreshInterval$.next({ pause: true, value: 0 }));
++
++    const renderHeader = async () => {
++      const mockSetMenuMountPoint = jest.fn();
++      const element = document.createElement('div');
++      document.body.appendChild(element);
++      mockElements.push(element);
++      render(<TraceTopNavMenu {...defaultProps} setMenuMountPoint={mockSetMenuMountPoint} />);
++      await act(async () => {
++        mockSetMenuMountPoint.mock.calls[0][0](element);
++      });
++      return element;
++    };
++
++    it('starts and stops with the refresh part of the time picker', async () => {
++      await renderHeader();
++      expect(screen.getByTestId('traceAutoRefresh')).toHaveTextContent('Off');
++
++      fireEvent.click(screen.getByTestId('superDatePickerToggleQuickMenuButton'));
++      expect(screen.queryByText('Commonly used')).not.toBeInTheDocument();
++      fireEvent.change(screen.getByTestId('superDatePickerRefreshIntervalInput'), {
++        target: { value: '5' },
++      });
++      fireEvent.change(screen.getByTestId('superDatePickerRefreshIntervalUnitsSelect'), {
++        target: { value: 's' },
++      });
++      fireEvent.click(screen.getByTestId('superDatePickerToggleRefreshButton'));
++      expect(mockRefreshInterval$.value).toEqual({ pause: false, value: 5000 });
++      expect(screen.getByTestId('traceAutoRefresh')).toHaveTextContent('5 seconds');
++
++      fireEvent.click(screen.getByTestId('superDatePickerToggleRefreshButton'));
++      expect(mockRefreshInterval$.value).toEqual({ pause: true, value: 5000 });
++      expect(screen.getByTestId('traceAutoRefresh')).toHaveTextContent('Off');
++    });
++
++    it('shows an interval that comes from the address', async () => {
++      await renderHeader();
++      act(() => mockRefreshInterval$.next({ pause: false, value: 10000 }));
++      expect(screen.getByTestId('traceAutoRefresh')).toHaveTextContent('10 seconds');
++    });
++
++    it('has no control in the flyout, which follows the list', () => {
++      render(<TraceTopNavMenu {...defaultProps} isFlyout={true} />);
++      expect(screen.queryByTestId('traceAutoRefresh')).not.toBeInTheDocument();
++    });
++
++    it('updates the open raw data in place', () => {
++      const { rerender } = render(<TraceTopNavMenu {...defaultProps} isFlyout={true} />);
++      fireEvent.click(screen.getByTestId('viewRawDataBtn'));
++      const modal = document.querySelector('.euiModal');
++      const button = screen.getByTestId('viewRawDataBtn');
++
++      rerender(
++        <TraceTopNavMenu {...defaultProps} isFlyout={true} payloadData={[{ test: 'newer' }]} />
++      );
++
++      expect(screen.getByText(/newer/)).toBeInTheDocument();
++      expect(document.querySelector('.euiModal')).toBe(modal);
++      expect(screen.getByTestId('viewRawDataBtn')).toBe(button);
++    });
++  });
++
+   describe('Trace ID Badge', () => {
+     it('displays trace ID badge with correct format when traceId is provided', async () => {
+       const mockSetMenuMountPoint = jest.fn();
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.tsx
+index e43bf3d0..0bfa5deb 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/top_nav_buttons.tsx
+@@ -26,6 +26,7 @@ import {
+ import type { MountPoint } from 'opensearch-dashboards/public';
+ import { useOpenSearchDashboards } from '../../../../../../../opensearch_dashboards_react/public';
+ import { DataExplorerServices } from '../../../../../../../data_explorer/public';
++import { TraceAutoRefresh } from './trace_auto_refresh';
+ 
+ export interface TraceTopNavMenuProps {
+   payloadData: any[];
+@@ -46,7 +47,7 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+ }) => {
+   const [isRawModalOpen, setRawModalOpen] = useState(false);
+   const {
+-    services: { chrome },
++    services: { chrome, data },
+   } = useOpenSearchDashboards<DataExplorerServices>();
+ 
+   const copyTraceId = async () => {
+@@ -60,7 +61,9 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+     }
+   };
+ 
+-  const HeaderContent: React.FC = () => (
++  // Elements, not components: a component defined here would be a new one on each render, and
++  // auto refresh would rebuild the header and the raw data under the user's hands.
++  const headerContent = (
+     <EuiFlexGroup alignItems="center" gutterSize="s" responsive={false}>
+       <EuiFlexItem grow={false}>
+         <EuiFlexGroup alignItems="center" gutterSize="s" responsive={false} wrap={true}>
+@@ -107,6 +110,11 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+           )}
+         </EuiFlexGroup>
+       </EuiFlexItem>
++      {!isFlyout && (
++        <EuiFlexItem grow={false}>
++          <TraceAutoRefresh timefilter={data.query.timefilter.timefilter} />
++        </EuiFlexItem>
++      )}
+       <EuiFlexItem grow={false}>
+         <EuiButton size="s" onClick={() => setRawModalOpen(true)} data-test-subj="viewRawDataBtn">
+           {i18n.translate('explore.traceDetails.topNav.viewRawData', {
+@@ -137,7 +145,7 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+     if (setMenuMountPoint && !isFlyout) {
+       const mount: MountPoint = (element) => {
+         const root = createRoot(element);
+-        root.render(<HeaderContent />);
++        root.render(headerContent);
+         return () => root.unmount();
+       };
+       setMenuMountPoint(mount);
+@@ -149,34 +157,33 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [setMenuMountPoint, traceId, setRawModalOpen, isFlyout]);
+ 
+-  const RawModal: React.FC = () =>
+-    isRawModalOpen ? (
+-      <EuiOverlayMask>
+-        <EuiModal onClose={() => setRawModalOpen(false)}>
+-          <EuiModalHeader>
+-            <EuiModalHeaderTitle>
+-              {i18n.translate('explore.traceDetails.modal.rawDataTitle', {
+-                defaultMessage: 'Raw data',
+-              })}
+-            </EuiModalHeaderTitle>
+-          </EuiModalHeader>
+-          <EuiModalBody>
+-            {payloadData && payloadData.length > 0 && (
+-              <EuiCodeBlock language="json" paddingSize="s" isCopyable overflowHeight={500}>
+-                {JSON.stringify(payloadData, null, 2)}
+-              </EuiCodeBlock>
+-            )}
+-          </EuiModalBody>
+-          <EuiModalFooter>
+-            <EuiButton onClick={() => setRawModalOpen(false)} fill>
+-              {i18n.translate('explore.traceDetails.modal.closeButton', {
+-                defaultMessage: 'Close',
+-              })}
+-            </EuiButton>
+-          </EuiModalFooter>
+-        </EuiModal>
+-      </EuiOverlayMask>
+-    ) : null;
++  const rawModal = isRawModalOpen ? (
++    <EuiOverlayMask>
++      <EuiModal onClose={() => setRawModalOpen(false)}>
++        <EuiModalHeader>
++          <EuiModalHeaderTitle>
++            {i18n.translate('explore.traceDetails.modal.rawDataTitle', {
++              defaultMessage: 'Raw data',
++            })}
++          </EuiModalHeaderTitle>
++        </EuiModalHeader>
++        <EuiModalBody>
++          {payloadData && payloadData.length > 0 && (
++            <EuiCodeBlock language="json" paddingSize="s" isCopyable overflowHeight={500}>
++              {JSON.stringify(payloadData, null, 2)}
++            </EuiCodeBlock>
++          )}
++        </EuiModalBody>
++        <EuiModalFooter>
++          <EuiButton onClick={() => setRawModalOpen(false)} fill>
++            {i18n.translate('explore.traceDetails.modal.closeButton', {
++              defaultMessage: 'Close',
++            })}
++          </EuiButton>
++        </EuiModalFooter>
++      </EuiModal>
++    </EuiOverlayMask>
++  ) : null;
+ 
+   // Set breadcrumb with service name from root span
+   useEffect(() => {
+@@ -193,11 +200,11 @@ export const TraceTopNavMenu: React.FC<TraceTopNavMenuProps> = ({
+     <>
+       {isFlyout ? (
+         <>
+-          <HeaderContent />
+-          <RawModal />
++          {headerContent}
++          {rawModal}
+         </>
+       ) : (
+-        <RawModal />
++        rawModal
+       )}
+     </>
+   );
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/trace_auto_refresh.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/trace_auto_refresh.tsx
+new file mode 100644
+index 00000000..c54421fe
+--- /dev/null
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/trace_auto_refresh.tsx
+@@ -0,0 +1,49 @@
++/*
++ * Copyright OpenSearch Contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++import React from 'react';
++import useObservable from 'react-use/lib/useObservable';
++import { map, startWith } from 'rxjs/operators';
++import { i18n } from '@osd/i18n';
++import { EuiSuperDatePicker } from '@elastic/eui';
++import { TimefilterContract } from '../../../../../../../data/public';
++
++/**
++ * The auto refresh part of the time picker, without the time range: a trace is shown whole.
++ * It gets the time filter as a prop, as the page header is outside of the services' context.
++ */
++export const TraceAutoRefresh: React.FC<{ timefilter: TimefilterContract }> = ({ timefilter }) => {
++  const interval$ = React.useMemo(
++    () =>
++      timefilter.getRefreshIntervalUpdate$().pipe(
++        startWith(undefined),
++        map(() => timefilter.getRefreshInterval())
++      ),
++    [timefilter]
++  );
++  const { pause, value } = useObservable(interval$, timefilter.getRefreshInterval());
++
++  return (
++    <div
++      role="group"
++      aria-label={i18n.translate('explore.traceDetails.topNav.autoRefresh', {
++        defaultMessage: 'Auto refresh',
++      })}
++      data-test-subj="traceAutoRefresh"
++      style={{ width: 160 }}
++    >
++      <EuiSuperDatePicker
++        compressed
++        isAutoRefreshOnly
++        isPaused={pause}
++        refreshInterval={value}
++        onRefreshChange={({ isPaused, refreshInterval }) =>
++          timefilter.setRefreshInterval({ pause: isPaused, value: refreshInterval })
++        }
++        onTimeChange={() => {}}
++      />
++    </div>
++  );
++};
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx
 index 0bab37a7..fec7f09d 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_cell.test.tsx
@@ -216,6 +572,104 @@ index c69f1d59..4e760c6d 100644
        return moment(value).format(TRACE_ANALYTICS_DATE_FORMAT);
      case 'serviceName':
        return resolveServiceNameFromSpan(item) || value || '-';
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.test.tsx
+index 1a44ff58..9036ad69 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.test.tsx
+@@ -3,7 +3,7 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import { render } from '@testing-library/react';
++import { fireEvent, render } from '@testing-library/react';
+ import { SpanHierarchyTable } from './span_hierarchy_table';
+ import { SpanTableProps } from './types';
+ 
+@@ -133,6 +133,49 @@ describe('SpanHierarchyTable', () => {
+     mockCall?.secondaryToolbar!.forEach((item: unknown) => expect(item).toBeDefined());
+   });
+ 
++  describe('when the spans are loaded again', () => {
++    const grandchild = { ...mockSpans[1], spanId: 'grandchild-1', parentSpanId: 'child-1' };
++    const load = (...spans: any[]) => {
++      mockParseHits.mockReturnValue(spans);
++      mockApplySpanFilters.mockReturnValue(spans);
++    };
++
++    it('keeps collapsed rows collapsed', () => {
++      const { getByTestId, rerender } = render(<SpanHierarchyTable {...defaultProps} />);
++      fireEvent.click(getByTestId('treeCollapseAll'));
++      expect(getByTestId('row-count')).toHaveTextContent('1');
++
++      load(...mockSpans, grandchild);
++      rerender(<SpanHierarchyTable {...defaultProps} payloadData="newer" />);
++
++      expect(getByTestId('row-count')).toHaveTextContent('1');
++    });
++
++    it('expands new spans', () => {
++      const { getByTestId, rerender } = render(<SpanHierarchyTable {...defaultProps} />);
++      load(...mockSpans, grandchild);
++      rerender(<SpanHierarchyTable {...defaultProps} payloadData="newer" />);
++      expect(getByTestId('row-count')).toHaveTextContent('3');
++
++      load(...mockSpans, grandchild, {
++        ...grandchild,
++        spanId: 'great-grandchild-1',
++        parentSpanId: 'grandchild-1',
++      });
++      rerender(<SpanHierarchyTable {...defaultProps} payloadData="newest" />);
++      expect(getByTestId('row-count')).toHaveTextContent('4');
++    });
++
++    it('expands everything when the filters change', () => {
++      const { getByTestId, rerender } = render(<SpanHierarchyTable {...defaultProps} />);
++      fireEvent.click(getByTestId('treeCollapseAll'));
++
++      rerender(<SpanHierarchyTable {...defaultProps} filters={[{ field: 'a', value: 'b' }]} />);
++
++      expect(getByTestId('row-count')).toHaveTextContent('2');
++    });
++  });
++
+   it('displays only spans returned by applySpanFilters', () => {
+     const filteredSpans = [mockSpans[0]];
+     mockApplySpanFilters.mockReturnValue(filteredSpans);
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.tsx
+index 9752499b..e72d6629 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_hierarchy_table.tsx
+@@ -53,6 +53,11 @@ export const SpanHierarchyTable: React.FC<SpanTableProps> = (props) => {
+     []
+   );
+ 
++  // What the expanded rows were last set for.
++  const expandedForRef = useRef<{ spanIds: Set<string>; filters?: SpanTableProps['filters'] }>({
++    spanIds: new Set(),
++  });
++
+   useEffect(() => {
+     if (!props.payloadData) return;
+     try {
+@@ -65,9 +70,16 @@ export const SpanHierarchyTable: React.FC<SpanTableProps> = (props) => {
+       setItems(hierarchy);
+       setTotal(hierarchy.length);
+ 
+-      // Auto-expand all spans by default to show the complete tree structure
++      // Auto-expand all spans by default to show the complete tree structure. When the same
++      // spans are loaded again (auto refresh), only expand the new ones.
+       const allSpanIds = new Set(filteredSpans.map((span) => span.spanId));
+-      setExpandedRows(allSpanIds);
++      const known = expandedForRef.current;
++      expandedForRef.current = { spanIds: allSpanIds, filters: props.filters };
++      setExpandedRows((prev) =>
++        known.filters === props.filters
++          ? new Set([...allSpanIds].filter((id) => prev.has(id) || !known.spanIds.has(id)))
++          : allSpanIds
++      );
+     } catch (error) {
+       // eslint-disable-next-line no-console
+       console.error('Error parsing payloadData in SpanDetailTableHierarchy:', error);
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx
 index ecc46d45..319737b9 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/span_list_table.test.tsx
@@ -333,6 +787,103 @@ index 9cbbcc3e..f9e3a057 100644
      },
      {
        id: 'startTime',
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.test.tsx
+index 00564116..251b6605 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.test.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.test.tsx
+@@ -110,4 +110,44 @@ describe('TimelineBrushSlider', () => {
+     expect(arg).not.toBeNull();
+     expect(arg.endTimeMs).toBe(6000);
+   });
++
++  it('goes on with a drag when the trace grows during it', () => {
++    const onChange = jest.fn();
++    const slider = (endTimeMs: number) => (
++      <TimelineBrushSlider
++        traceTimeRange={{ startTimeMs: 1000, endTimeMs, durationMs: endTimeMs - 1000 }}
++        spans={spans}
++        onChange={onChange}
++        paddingPercent={0}
++      />
++    );
++    const move = (clientX: number) => {
++      // jsdom's synthetic pointer events don't carry clientX.
++      const event = new Event('pointermove');
++      Object.assign(event, { clientX });
++      fireEvent(window, event);
++    };
++    const { getByTestId, rerender } = render(slider(6000));
++    const down = new Event('pointerdown', { bubbles: true });
++    Object.assign(down, { clientX: 0 });
++    fireEvent(getByTestId('timelineBrushHandleLeft'), down);
++    move(200);
++    expect(onChange).toHaveBeenLastCalledWith({
++      startTimeMs: 2000,
++      endTimeMs: 6000,
++      durationMs: 4000,
++    });
++
++    rerender(slider(11000));
++    move(400);
++
++    fireEvent.pointerUp(window);
++
++    // The scale of the drag is the one it started with, so the handle doesn't jump.
++    expect(onChange).toHaveBeenLastCalledWith({
++      startTimeMs: 3000,
++      endTimeMs: 6000,
++      durationMs: 3000,
++    });
++  });
+ });
+diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.tsx
+index 057eed01..e80fa2ab 100644
+--- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.tsx
++++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_brush_slider.tsx
+@@ -91,6 +91,11 @@ export const TimelineBrushSlider: React.FC<TimelineBrushSliderProps> = ({
+   const fracRef = useRef({ start: startFrac, end: endFrac });
+   fracRef.current = { start: startFrac, end: endFrac };
+   const pointerStartRef = useRef({ x: 0, start: 0, end: 0 });
++  // The trace can grow during a drag (auto refresh). The drag goes on with the scale it started
++  // with, through callbacks that stay the same, as the window-level listeners are tied to them.
++  const latestRef = useRef({ onChange, traceStart, fullDuration });
++  latestRef.current = { onChange, traceStart, fullDuration };
++  const dragScaleRef = useRef({ traceStart, fullDuration });
+ 
+   // Latest window fractions awaiting emit. The rAF throttle emits the most
+   // recent sample per frame (not the first), and flush() drains it on release.
+@@ -100,13 +105,18 @@ export const TimelineBrushSlider: React.FC<TimelineBrushSliderProps> = ({
+     pendingRef.current = null;
+     if (!pending) return;
+     if (pending.start <= 0 && pending.end >= 1) {
+-      onChange(null);
++      latestRef.current.onChange(null);
+       return;
+     }
+-    const startMs = traceStart + pending.start * fullDuration;
+-    const endMs = traceStart + pending.end * fullDuration;
+-    onChange({ startTimeMs: startMs, endTimeMs: endMs, durationMs: endMs - startMs });
+-  }, [onChange, traceStart, fullDuration]);
++    const scale = dragScaleRef.current;
++    const startMs = scale.traceStart + pending.start * scale.fullDuration;
++    const endMs = scale.traceStart + pending.end * scale.fullDuration;
++    latestRef.current.onChange({
++      startTimeMs: startMs,
++      endTimeMs: endMs,
++      durationMs: endMs - startMs,
++    });
++  }, []);
+ 
+   const emit = useCallback(
+     (nextStart: number, nextEnd: number) => {
+@@ -164,6 +174,7 @@ export const TimelineBrushSlider: React.FC<TimelineBrushSliderProps> = ({
+       event.preventDefault();
+       event.stopPropagation();
+       dragModeRef.current = mode;
++      dragScaleRef.current = latestRef.current;
+       pointerStartRef.current = {
+         x: event.clientX,
+         start: fracRef.current.start,
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx
 index 354eb7c5..aca3ac21 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_header.test.tsx
@@ -2143,10 +2694,55 @@ index daf82dc5..9885d702 100644
  };
  
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
-index ff600a05..5590c8d4 100644
+index ff600a05..6ff279b8 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.test.tsx
-@@ -90,6 +90,7 @@ jest.mock('./public/traces/span_detail_panel', () => ({
+@@ -3,10 +3,11 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
+-import { fireEvent, render, waitFor, screen } from '@testing-library/react';
++import { act, fireEvent, render, waitFor, screen } from '@testing-library/react';
+ import { TraceDetails, toggleDependencyFilterIn } from './trace_view';
+ import { createMemoryHistory } from 'history';
+ import { Router } from 'react-router-dom';
++import { Subject } from 'rxjs';
+ import { getServiceInfo, NoMatchMessage } from './public/utils/helper_functions';
+ 
+ const mockChrome = {
+@@ -15,14 +16,24 @@ const mockChrome = {
+   }),
+ };
+ 
++const mockAutoRefreshFetch$ = new Subject<void>();
++
+ const mockData = {
+   query: {
+     pplService: {
+       execute: jest.fn(),
+     },
++    timefilter: {
++      timefilter: { getAutoRefreshFetch$: () => mockAutoRefreshFetch$ },
++    },
+   },
+ };
+ 
++const mockUseUrlStateSync = jest.fn();
++jest.mock('../../../utils/hooks/use_url_state_sync', () => ({
++  useUrlStateSync: (...args: any[]) => mockUseUrlStateSync(...args),
++}));
++
+ jest.mock('../../../../../../opensearch_dashboards_react/public', () => ({
+   useOpenSearchDashboards: () => ({
+     services: {
+@@ -85,11 +96,13 @@ jest.mock('./state/trace_app_state', () => ({
+ }));
+ 
+ jest.mock('./public/traces/span_detail_panel', () => ({
+-  SpanDetailPanel: ({ onSpanSelect, selectedSpanId, payloadData }: any) => (
++  SpanDetailPanel: ({ onSpanSelect, selectedSpanId, payloadData, allTraceSpans }: any) => (
+     <div data-testid="span-detail-panel">
++      <div data-testid="all-spans-count">{allTraceSpans?.length}</div>
        <button onClick={() => onSpanSelect && onSpanSelect('test-span-id')}>Select Span</button>
        <div>Selected: {selectedSpanId || 'none'}</div>
        <div>Data count: {JSON.parse(payloadData || '[]').length}</div>
@@ -2154,7 +2750,7 @@ index ff600a05..5590c8d4 100644
      </div>
    ),
  }));
-@@ -104,6 +105,15 @@ jest.mock('./public/traces/span_detail_tabs', () => ({
+@@ -104,6 +117,15 @@ jest.mock('./public/traces/span_detail_tabs', () => ({
        >
          Add span filter
        </button>
@@ -2170,7 +2766,7 @@ index ff600a05..5590c8d4 100644
      </div>
    ),
  }));
-@@ -614,6 +624,83 @@ describe('TraceDetails', () => {
+@@ -614,6 +636,291 @@ describe('TraceDetails', () => {
      expect(screen.queryByText('span-1')).not.toBeInTheDocument();
    });
  
@@ -2251,14 +2847,230 @@ index ff600a05..5590c8d4 100644
 +    });
 +  });
 +
++  describe('auto refresh', () => {
++    const newSpan = { ...mockTraceData[1], spanId: 'span-3', name: 'operation-3' };
++    const text = (testId: string) =>
++      document.querySelector(`[data-testid="${testId}"]`)?.textContent ?? null;
++    const spanIds = () => JSON.parse(text('payload')!).map((span: any) => span.spanId);
++    const tick = () => act(async () => mockAutoRefreshFetch$.next());
++    // The mocked transformation passes the spans of a response through.
++    const respondWith = (...spans: any[]) =>
++      mockPplService.fetchTraceSpans.mockResolvedValue({ spans });
++    const deferred = () => {
++      let resolve: (value: any) => void = () => {};
++      const promise = new Promise((r) => (resolve = r));
++      return { promise, resolve };
++    };
++    let consoleError: jest.SpyInstance;
++
++    beforeEach(() => {
++      jest
++        .requireMock('./public/traces/generate_color_map')
++        .generateColorMap.mockImplementation(() => ({}));
++      mockTransformPPLDataToTraceHits.mockImplementation((response: any) => response.spans);
++      mockPplService.fetchTraceSpans.mockReset();
++      respondWith(...mockTraceData);
++      consoleError = jest.spyOn(console, 'error').mockImplementation(() => {});
++    });
++
++    afterEach(() => {
++      consoleError.mockRestore();
++    });
++
++    const renderTrace = async (props = {}) => {
++      const view = render(
++        <Router history={createMemoryHistory()}>
++          <TraceDetails {...props} />
++        </Router>
++      );
++      await waitFor(() => expect(text('payload')).not.toBeNull());
++      return view;
++    };
++
++    it.each([
++      ['page', {}],
++      ['flyout', { isFlyout: true }],
++    ])('loads the spans and logs again on each tick in the %s', async (_name, props) => {
++      await renderTrace(props);
++      expect(mockCorrelationService.checkCorrelationsAndFetchLogs).toHaveBeenCalledTimes(1);
++
++      respondWith(...mockTraceData, newSpan);
++      await tick();
++
++      expect(spanIds()).toEqual(['span-1', 'span-2', 'span-3']);
++      expect(mockCorrelationService.checkCorrelationsAndFetchLogs).toHaveBeenCalledTimes(2);
++    });
++
++    it('stops when the page is closed', async () => {
++      const { unmount } = await renderTrace();
++      unmount();
++      await tick();
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(1);
++    });
++
++    it('keeps the interval in the address of the page, and leaves that to the list in the flyout', async () => {
++      const { unmount } = await renderTrace();
++      expect(mockUseUrlStateSync).toHaveBeenCalled();
++      unmount();
++      mockUseUrlStateSync.mockClear();
++
++      await renderTrace({ isFlyout: true });
++      expect(mockUseUrlStateSync).not.toHaveBeenCalled();
++    });
++
++    it('shows the loaded spans and logs, not a spinner, while it loads', async () => {
++      await renderTrace();
++      const spans = deferred();
++      const logs = deferred();
++      mockPplService.fetchTraceSpans.mockReturnValueOnce(spans.promise);
++      mockCorrelationService.checkCorrelationsAndFetchLogs.mockReturnValueOnce(logs.promise);
++
++      await tick();
++
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(2);
++      expect(document.querySelector('.euiLoadingSpinner')).not.toBeInTheDocument();
++      expect(spanIds()).toEqual(['span-1', 'span-2']);
++      expect(text('logs-loading')).toBe('false');
++      await act(async () => {
++        spans.resolve({ spans: mockTraceData });
++        logs.resolve({ logDatasets: [], datasetLogs: {}, logHitCount: 0, errors: [] });
++      });
++    });
++
++    it('skips ticks while the last request is still running', async () => {
++      await renderTrace();
++      const slow = deferred();
++      mockPplService.fetchTraceSpans.mockReturnValueOnce(slow.promise);
++
++      await tick();
++      await tick();
++      await tick();
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(2);
++
++      await act(async () => slow.resolve({ spans: mockTraceData }));
++      await tick();
++      expect(mockPplService.fetchTraceSpans).toHaveBeenCalledTimes(3);
++    });
++
++    it('keeps the filters', async () => {
++      await renderTrace();
++      respondWith(mockTraceData[0]);
++      fireEvent.click(screen.getByTestId('addSpanFilterButton'));
++      await waitFor(() => expect(spanIds()).toEqual(['span-1']));
++      const filters = [{ field: 'spanId', value: 'span-1', operator: '=' }];
++
++      await tick();
++
++      expect(mockPplService.fetchTraceSpans.mock.calls.slice(2)).toContainEqual([
++        expect.objectContaining({ filters }),
++      ]);
++      expect(spanIds()).toEqual(['span-1']);
++    });
++
++    it('also updates the whole trace behind filtered spans', async () => {
++      await renderTrace();
++      const all = [...mockTraceData, newSpan];
++      mockPplService.fetchTraceSpans.mockImplementation(async ({ filters }: any) => ({
++        spans: filters.length ? [mockTraceData[0]] : all,
++      }));
++      fireEvent.click(screen.getByTestId('addSpanFilterButton'));
++      await waitFor(() => expect(spanIds()).toEqual(['span-1']));
++      expect(text('all-spans-count')).toBe('2');
++
++      await tick();
++
++      expect(spanIds()).toEqual(['span-1']);
++      expect(text('all-spans-count')).toBe('3');
++    });
++
++    it('ignores its response when a filter changed in the meantime', async () => {
++      await renderTrace();
++      const slow = deferred();
++      mockPplService.fetchTraceSpans.mockReturnValueOnce(slow.promise);
++      await tick();
++
++      respondWith(mockTraceData[0]);
++      fireEvent.click(screen.getByTestId('addSpanFilterButton'));
++      await waitFor(() => expect(spanIds()).toEqual(['span-1']));
++      await act(async () => slow.resolve({ spans: [...mockTraceData, newSpan] }));
++
++      expect(spanIds()).toEqual(['span-1']);
++    });
++
++    it('keeps the spans and shows a note when it fails, until it works again', async () => {
++      await renderTrace();
++      expect(screen.queryByTestId('traceViewRefreshError')).not.toBeInTheDocument();
++
++      mockPplService.fetchTraceSpans.mockRejectedValueOnce(new Error('cluster is busy'));
++      await tick();
++      expect(spanIds()).toEqual(['span-1', 'span-2']);
++      expect(screen.getByTestId('traceViewRefreshError')).toHaveTextContent('cluster is busy');
++      expect(screen.queryByTestId('traceViewFetchError')).not.toBeInTheDocument();
++
++      await tick();
++      expect(screen.queryByTestId('traceViewRefreshError')).not.toBeInTheDocument();
++    });
++
++    it('recovers a page whose first load failed', async () => {
++      mockPplService.fetchTraceSpans.mockRejectedValueOnce(new Error('cluster is busy'));
++      render(
++        <Router history={createMemoryHistory()}>
++          <TraceDetails />
++        </Router>
++      );
++      await waitFor(() => expect(screen.getByTestId('traceViewFetchError')).toBeInTheDocument());
++
++      await tick();
++
++      expect(screen.queryByTestId('traceViewFetchError')).not.toBeInTheDocument();
++      expect(spanIds()).toEqual(['span-1', 'span-2']);
++    });
++
++    it('keeps the logs of a dataset that fails, and updates the others', async () => {
++      const datasets = [{ id: 'a' }, { id: 'b' }];
++      const respond = (a: number, b: number, errors: string[]) =>
++        mockCorrelationService.checkCorrelationsAndFetchLogs.mockResolvedValueOnce({
++          logDatasets: datasets,
++          datasetLogs: { a: Array(a).fill({}), b: Array(b).fill({}) },
++          logHitCount: a + b,
++          errors,
++        });
++      respond(2, 1, []);
++      await renderTrace();
++      expect(text('log-count')).toBe('3');
++
++      respond(0, 4, ['a: failed']);
++      await tick();
++      expect(text('log-count')).toBe('6');
++
++      mockCorrelationService.checkCorrelationsAndFetchLogs.mockResolvedValueOnce({
++        logDatasets: [],
++        datasetLogs: {},
++        logHitCount: 0,
++        errors: ['no connection'],
++      });
++      await tick();
++      expect(text('log-count')).toBe('6');
++      expect(text('log-datasets-count')).toBe('2');
++    });
++  });
++
    it('handles span filtering when no filters applied', async () => {
      mockTransformPPLDataToTraceHits.mockImplementation(() => mockTraceData);
  
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
-index f5130ccf..fa9f0449 100644
+index f5130ccf..849f5d86 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/trace_view.tsx
-@@ -75,8 +75,11 @@ import { TraceLogsTab } from './public/logs/trace_logs_tab';
+@@ -4,6 +4,7 @@
+  */
+ 
+ import React, { useEffect, useState, useMemo, useRef, useCallback } from 'react';
++import moment from 'moment';
+ import { i18n } from '@osd/i18n';
+ import {
+   EuiPanel,
+@@ -75,11 +76,16 @@ import { TraceLogsTab } from './public/logs/trace_logs_tab';
  import { DataView, Dataset } from '../../../../../../data/common';
  import { TraceDetailTab } from './constants/trace_detail_tabs';
  import { isSpanError } from './public/traces/ppl_resolve_helpers';
@@ -2272,7 +3084,39 @@ index f5130ccf..fa9f0449 100644
  import { buildTraceDetailsUrl } from '../../../../components/data_table/table_cell/trace_utils/trace_utils';
  import { validateRequiredTraceFields } from '../../../../utils/trace_field_validation';
  import { SERVICE_NAME_FILTER_FIELD } from '../../../../utils/trace_field_constants';
-@@ -202,7 +205,13 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
++import { useUrlStateSync } from '../../../utils/hooks/use_url_state_sync';
++import { ExploreServices } from '../../../../types';
+ 
+ /*
+  * Trace:Details
+@@ -113,6 +119,26 @@ const isFilterableField = (name: string): boolean =>
+   name.startsWith('resource.attributes.') ||
+   name.startsWith('instrumentationScope.');
+ 
++/** The loaded response as spans that can be shown. Client-side filters are not applied. */
++const toTraceHits = (response: PPLResponse, receivedAtMs: number): TraceHit[] =>
++  stampInProgressSpans(transformPPLDataToTraceHits(response), receivedAtMs).filter((hit) => {
++    const hasUnixNano = !!hit.startTimeUnixNano && !!hit.endTimeUnixNano;
++    const hasRegularTime = !!hit.startTime && !!hit.endTime;
++    return hasUnixNano || hasRegularTime;
++  });
++
++/** Keeps the refresh interval in the address (`_g`), like the traces list does. */
++const GlobalStateSync: React.FC = () => {
++  const { services } = useOpenSearchDashboards<ExploreServices>();
++  useUrlStateSync(services);
++  return null;
++};
++
++interface TraceLogs {
++  logDatasets: Dataset[];
++  datasetLogs: Record<string, LogHit[]>;
++}
++
+ interface ResizeObserverTarget extends Element {
+   _lastWidth?: number;
+   _lastHeight?: number;
+@@ -202,13 +228,23 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
  
    const [transformedHits, setTransformedHits] = useState<TraceHit[]>([]);
    const [spanFilters, setSpanFilters] = useState<SpanFilter[]>([]);
@@ -2281,37 +3125,226 @@ index f5130ccf..fa9f0449 100644
 +  // spans doesn't move it.
 +  const [traceResponse, setTraceResponse] = useState<{
 +    data: PPLResponse;
++    /** The whole trace, if it was loaded: `data` without server-side filters. */
++    allData?: PPLResponse;
 +    receivedAtMs: number;
 +  } | null>(null);
 +  const pplQueryData = traceResponse?.data;
    const [isBackgroundLoading, setIsBackgroundLoading] = useState<boolean>(false);
    const [unfilteredHits, setUnfilteredHits] = useState<TraceHit[]>([]);
    // Set when the span fetch itself fails (e.g. a backend query error). Kept
-@@ -325,7 +334,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
-           limit: TRACE_SPAN_LIMIT,
-           filters: serverFilters,
+   // distinct from "no matching spans" so we don't mislabel a failed query as an
+   // invalid/not-found trace.
+   const [fetchError, setFetchError] = useState<Error | null>(null);
++  // Set when an auto refresh fails: the spans loaded before stay.
++  const [refreshError, setRefreshError] = useState<Error | null>(null);
+   // Filterable fields resolved from the dataset (data view) field list. Resolved
+   // only when the dataset changes (the data-view lookup is async/expensive), then
+   // merged UI-side with the current result's fields in the datasetFields memo.
+@@ -231,9 +267,11 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+       shouldResetTabRef.current = false;
+     }
+   }, [spanId]);
+-  const [logDatasets, setLogDatasets] = useState<Dataset[]>([]);
+-  const [datasetLogs, setDatasetLogs] = useState<Record<string, LogHit[]>>({});
+-  const [logHitCount, setLogHitCount] = useState<number>(0);
++  const [{ logDatasets, datasetLogs }, setTraceLogs] = useState<TraceLogs>({
++    logDatasets: [],
++    datasetLogs: {},
++  });
++  const logHitCount = Object.values(datasetLogs).reduce((sum, logs) => sum + logs.length, 0);
+   const [isLogsLoading, setIsLogsLoading] = useState<boolean>(false);
+   const [fieldValidation, setFieldValidation] = useState<{
+     isValid: boolean;
+@@ -279,63 +317,105 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+     [spanFilters]
+   );
+ 
++  // Only the last request for spans, and for logs, may change the page. A refresh waits until
++  // none is running.
++  const spansRequestRef = useRef(0);
++  const logsRequestRef = useRef(0);
++  const runningRequestsRef = useRef(0);
++
+   // Check for correlations and fetch logs data
+-  useEffect(() => {
+-    if (dataset?.id && correlationService && data && traceId) {
+-      setIsLogsLoading(true);
+-      correlationService
+-        .checkCorrelationsAndFetchLogs(dataset, data, traceId, LOGS_DATA)
+-        .then((result) => {
+-          setLogDatasets(result.logDatasets);
+-          setDatasetLogs(result.datasetLogs);
+-          setLogHitCount(result.logHitCount);
+-        })
+-        .catch((error) => {
+-          // eslint-disable-next-line no-console
+-          console.error('Error fetching logs:', error);
+-        })
+-        .finally(() => {
+-          setIsLogsLoading(false);
++  const fetchLogs = async (isRefresh: boolean) => {
++    if (!dataset?.id || !correlationService || !data || !traceId) return;
++    const request = ++logsRequestRef.current;
++    runningRequestsRef.current++;
++    if (!isRefresh) setIsLogsLoading(true);
++    try {
++      const result = await correlationService.checkCorrelationsAndFetchLogs(
++        dataset,
++        data,
++        traceId,
++        LOGS_DATA
++      );
++      if (request !== logsRequestRef.current) return;
++      setTraceLogs((prev) => {
++        if (!isRefresh || !result.errors?.length) return result;
++        // The lookup of the logs datasets failed.
++        if (result.logDatasets.length === 0) return prev;
++        // The query of a logs dataset failed. It then has no logs.
++        const merged = { ...result.datasetLogs };
++        Object.keys(merged).forEach((id) => {
++          if (merged[id].length === 0) merged[id] = prev.datasetLogs[id] ?? [];
          });
++        return { logDatasets: result.logDatasets, datasetLogs: merged };
++      });
++    } catch (error) {
++      // eslint-disable-next-line no-console
++      console.error('Error fetching logs:', error);
++    } finally {
++      runningRequestsRef.current--;
++      if (request === logsRequestRef.current) setIsLogsLoading(false);
+     }
++  };
++
++  useEffect(() => {
++    fetchLogs(false);
++    // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [dataset, correlationService, data, traceId]);
+ 
+   const isLoading = prevTraceId !== traceId && traceId !== undefined;
+ 
+-  useEffect(() => {
+-    const fetchData = async (filters: SpanFilter[] = []) => {
+-      if (!pplService || !traceId || !dataset) return;
++  const fetchSpans = async (isRefresh: boolean) => {
++    if (!pplService || !traceId || !dataset) return;
++    const request = ++spansRequestRef.current;
++    runningRequestsRef.current++;
++
++    if (isLoading) {
++      setTransformedHits([]);
++      setUnfilteredHits([]);
++    } else if (!isRefresh) {
++      // Use background loading for filter updates
++      setIsBackgroundLoading(true);
++    }
+ 
+-      if (isLoading) {
+-        setTransformedHits([]);
+-        setUnfilteredHits([]);
++    try {
++      if (!isRefresh) setFetchError(null);
++      const query = (filters: SpanFilter[]): Promise<PPLResponse> =>
++        pplService.fetchTraceSpans({ traceId, dataset, limit: TRACE_SPAN_LIMIT, filters });
++      // Separate client-side filters from server-side filters
++      const serverFilters = spanFilters.filter((filter) => !isClientSideFilter(filter));
++      const [response, allData] = await Promise.all([
++        query(serverFilters),
++        // A new filter doesn't change the whole trace, but time does.
++        isRefresh && serverFilters.length > 0 ? query([]) : undefined,
++      ]);
++      if (request !== spansRequestRef.current) return;
++      setTraceResponse({
++        data: response,
++        allData: serverFilters.length > 0 ? allData : response,
++        receivedAtMs: Date.now(),
++      });
++      setFetchError(null);
++      setRefreshError(null);
++    } catch (err) {
++      // eslint-disable-next-line no-console
++      console.error('Failed to fetch trace data:', err);
++      if (request !== spansRequestRef.current) return;
++      const error = err instanceof Error ? err : new Error(String(err));
++      if (isRefresh && !fetchError) {
++        setRefreshError(error);
+       } else {
+-        // Use background loading for filter updates
+-        setIsBackgroundLoading(true);
++        setFetchError(error);
+       }
+-
+-      try {
+-        setFetchError(null);
+-        // Separate client-side filters from server-side filters
+-        const serverFilters = filters.filter((filter) => !isClientSideFilter(filter));
+-
+-        const response = await pplService.fetchTraceSpans({
+-          traceId,
+-          dataset,
+-          limit: TRACE_SPAN_LIMIT,
+-          filters: serverFilters,
+-        });
 -        setPplQueryData(response);
-+        setTraceResponse({ data: response, receivedAtMs: Date.now() });
-       } catch (err) {
-         // eslint-disable-next-line no-console
-         console.error('Failed to fetch trace data:', err);
-@@ -353,9 +362,12 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+-      } catch (err) {
+-        // eslint-disable-next-line no-console
+-        console.error('Failed to fetch trace data:', err);
+-        setFetchError(err instanceof Error ? err : new Error(String(err)));
+-      } finally {
++    } finally {
++      runningRequestsRef.current--;
++      if (request === spansRequestRef.current) {
+         setIsBackgroundLoading(false);
+         setPrevTraceId(traceId);
+       }
+-    };
++    }
++  };
+ 
++  useEffect(() => {
+     // Handle the case where traceId is null/missing - validate as missing field
+     if (!traceId) {
+       const validation = validateRequiredTraceFields({ traceId: null } as any);
+@@ -343,20 +423,32 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+       return;
+     }
+ 
+-    if (traceId && dataset && pplService) {
+-      fetchData(spanFilters);
+-    }
++    fetchSpans(false);
+     // Refetch when the trace changes or when server-side filters change
+     // (serverFilterKey). spanFilters itself is intentionally excluded to avoid
+     // an extra refetch when only the client-side isError toggle changes.
+     // eslint-disable-next-line react-hooks/exhaustive-deps
    }, [traceId, dataset, pplService, serverFilterKey]);
  
++  // Auto refresh, with the interval of the time filter. The page has a control for it in its
++  // header. The flyout has none, and follows the traces list.
++  const refreshRef = useRef(() => {});
++  refreshRef.current = () => {
++    if (runningRequestsRef.current > 0) return;
++    fetchSpans(true);
++    fetchLogs(true);
++  };
++  useEffect(() => {
++    const subscription = data.query.timefilter.timefilter
++      .getAutoRefreshFetch$()
++      .subscribe(() => refreshRef.current());
++    return () => subscription.unsubscribe();
++  }, [data]);
++
    useEffect(() => {
 -    if (!pplQueryData) return;
 +    if (!traceResponse || !pplQueryData) return;
      // Transform the PPL data to trace hits format
 -    const transformed = transformPPLDataToTraceHits(pplQueryData);
-+    const transformed = stampInProgressSpans(
-+      transformPPLDataToTraceHits(pplQueryData),
-+      traceResponse.receivedAtMs
-+    );
-     let hits = transformed.length > 0 ? transformed : [];
+-    let hits = transformed.length > 0 ? transformed : [];
++    let hits = toTraceHits(pplQueryData, traceResponse.receivedAtMs);
  
      // Apply client-side filters
-@@ -365,9 +377,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+     const clientFilters = spanFilters.filter(isClientSideFilter);
+@@ -365,22 +457,11 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
          hits = hits.filter((span: TraceHit) => isSpanError(span));
        }
        if (filter.field === DURATION_MIN_FILTER_FIELD) {
@@ -2322,15 +3355,64 @@ index f5130ccf..fa9f0449 100644
        }
      });
  
-@@ -397,7 +407,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+-    hits = hits.filter((hit) => {
+-      const hasUnixNano = !!hit.startTimeUnixNano && !!hit.endTimeUnixNano;
+-      const hasRegularTime = !!hit.startTime && !!hit.endTime;
+-      return hasUnixNano || hasRegularTime;
+-    });
+-
+     setTransformedHits(hits);
+-    if (spanFilters.length === 0) {
+-      setUnfilteredHits(hits);
+-    }
+ 
+     // Validate fields from either hits or raw PPL data
+     if (hits.length > 0) {
+@@ -397,7 +478,12 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
      } else {
        setFieldValidation(null);
      }
 -  }, [pplQueryData, spanFilters]);
 +  }, [traceResponse, pplQueryData, spanFilters]);
++
++  useEffect(() => {
++    if (!traceResponse?.allData) return;
++    setUnfilteredHits(toTraceHits(traceResponse.allData, traceResponse.receivedAtMs));
++  }, [traceResponse]);
  
    // Load the dataset's filterable fields (data view field list), merged UI-side
    // with fields present in the current result. Fields starting with "_" and
+@@ -719,6 +805,22 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+           <NoMatchMessage traceId={traceId} />
+         ) : (
+           <TraceDependenciesContext.Provider value={traceDependencies}>
++            {refreshError && traceResponse && (
++              <EuiCallOut
++                size="s"
++                color="warning"
++                iconType="alert"
++                title={i18n.translate('explore.traceView.refreshError.title', {
++                  defaultMessage:
++                    'The last refresh failed. This is the trace as of {time}. {message}',
++                  values: {
++                    time: moment(traceResponse.receivedAtMs).format('HH:mm:ss'),
++                    message: refreshError.message,
++                  },
++                })}
++                data-test-subj="traceViewRefreshError"
++              />
++            )}
+             <div className="exploreTraceView__tabsContainer">
+               <EuiPanel paddingSize="none" color="transparent" hasBorder={false}>
+                 <TraceDetailTabs
+@@ -878,6 +980,7 @@ export const TraceDetails: React.FC<TraceDetailsProps> = ({
+     </>
+   ) : (
+     <>
++      <GlobalStateSync />
+       {traceId && renderTraceDetailsHeader()}
+       {renderTraceDetailsContent()}
+     </>
 diff --git a/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx b/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx
 index fef7decb..3226d0ba 100644
 --- a/src/plugins/explore/public/components/data_table/table_cell/table_cell.test.tsx

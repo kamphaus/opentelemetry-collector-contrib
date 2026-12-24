@@ -50,9 +50,10 @@ The story is one run, `deploy-prod`, with four tasks. It takes 130 seconds.
 | 110 s | `test` ends. |
 | 130 s | `deploy-prod` ends, with the status OK. |
 
-The pictures are from one run, and show the same trace after a reload of the page.
+The pictures are from one run. The timeline is one page that stayed open and refreshed
+itself every 5 seconds.
 
-**After 33 s, everything is in progress.** A bar is solid up to the time the
+**After 35 s, everything is in progress.** A bar is solid up to the time the
 connector last heard from the span, and striped from there to now. `scan` missed
 its last heartbeat, so its bar has the longest striped part. The bar of `lint` is
 striped from the start, because it has just started and sent no heartbeat yet.
@@ -61,12 +62,12 @@ striped from the start, because it has just started and sent no heartbeat yet.
 
 **After 60 s, `scan` stands out.** `build` and `lint` are finished, and
 look like any finished span: `lint` ended with an error, so its bar has red edges
-and there is a warning sign next to its name. The others were heard from seconds
-ago, but `scan` was not. Nothing has decided yet that something is wrong with it.
+and there is a warning sign next to its name. The others were heard from 10 seconds
+ago, but `scan` 40 seconds ago. Nothing has decided yet that something is wrong with it.
 
 ![Timeline in which "scan" was last seen much longer ago than the others](screenshots/after-2-silent.png)
 
-**After 92 s, `scan` is abandoned.** The connector gave up on it and sent a final
+**After 90 s, `scan` is abandoned.** The connector gave up on it and sent a final
 span with an error status and `error.type` = `abandoned`. `lint` has an error
 status too, but it reported its end itself, with its own `error.type`. So it shows
 its duration, and not "Abandoned". The run goes on.
@@ -174,8 +175,16 @@ python3 setup_dashboards.py
 ```
 
 It waits for the first spans, tells Dashboards where the spans are, and prints the
-address of the traces list. Open it, and click a span ID to open the trace. **The
-pages don't update by themselves: reload them to see the current state.**
+address of the traces list. Open it, and click a span ID to open the trace.
+
+To follow the run, turn on auto refresh. It is off at first, on each page that you
+open:
+
+- **Page of a trace:** click the clock at the top right, enter 5 seconds and click
+  "Start". The page refreshes until you click "Stop", also after the run has ended.
+- **Traces list:** the same setting is at the bottom of the menu of the time picker.
+  If you click a time in the list, the trace opens in a panel, which refreshes
+  together with the list.
 
 The list only covers the last 15 minutes. If it is empty later, choose a longer
 time range at the top right.
@@ -261,7 +270,7 @@ settings in [`data-prepper/pipelines.yaml`](data-prepper/pipelines.yaml) and
   `span.attributes.http@method`.
 
 **User interface: a patch.** [`discover-traces.patch`](discover-traces.patch)
-changes about 500 lines of the `explore` plugin and adds about 1000 lines of
+changes about 800 lines of the `explore` plugin and adds about 1500 lines of
 tests. It is made for this demo and wasn't proposed to OpenSearch. One function
 decides about the state of a span, and all views use it:
 
@@ -278,8 +287,13 @@ attribute `cicd.span.last_seen`. Without this attribute, the bar of an unfinishe
 span is fully striped and only reads "In progress", and the bar of an abandoned one
 has no stripes.
 
-The patch also contains two small changes beyond partial spans:
+The patch also contains changes beyond partial spans:
 
+- The page of a trace has auto refresh. In Dashboards as released, only the traces
+  list has it. The control is the refresh part of the list's time picker, and the
+  interval is kept in the address in the same way. A refresh loads the spans and the
+  related logs, and keeps the selected span, the filters, the zoom of the timeline and
+  collapsed rows. If it fails, the page keeps the trace and shows a note.
 - The page of a single document has a Timeline tab too. In Dashboards as released,
   it only shows the error `selectedSpanId is not defined`, for finished traces as
   well. With the patch, it shows the timeline.
@@ -318,7 +332,9 @@ Limits of the setup:
 
 Limits of the patched page:
 
-- An open page doesn't update. Reload it.
+- Between two refreshes, the page stands still: the bars of unfinished spans don't
+  grow, and "last seen 5s ago" doesn't count up.
+- If you moved the trace map, a refresh can center it again when its numbers changed.
 - The "Raw span" tab shows the end time as stored, in 1970. So should the traces
   list, if you add the column `endTime` (\*).
 - Sorting the span list by duration, ascending, puts unfinished spans first. Sorting

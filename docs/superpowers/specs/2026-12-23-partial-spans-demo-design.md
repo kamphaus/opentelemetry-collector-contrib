@@ -44,7 +44,6 @@ event producer ──OTLP logs──> Collector (cicdevents) ──OTLP──> D
 - The classic Trace Analytics app, the APM pages and Agent Traces in Dashboards.
 - The newer APM service map (`otel_apm_service_map`): it counts repeated spans as extra requests. The demo uses the
   classic `service_map` processor.
-- Live updating of an open page. Reloading the browser shows the current state.
 - Contributing the Dashboards patch upstream.
 
 ## Anti-goals
@@ -216,6 +215,23 @@ deploy-prod   ████████████████████▒▒
 - An abandoned span still counts as an error in filters and error counts.
 - Finished spans look exactly as before.
 - The Gantt chart code in the plugin isn't patched: no page uses it in the source we read.
+
+### Auto refresh
+
+Added on 2026-12-24. The first design left live updates out, and the user asked for them later. The traces list already
+has auto refresh, the page of a trace doesn't.
+
+- The control is the list's time picker, `EuiSuperDatePicker`, in its mode that shows only auto refresh. The rest of the
+  picker's code belongs to the list's query and isn't reused.
+- Off by default. The interval belongs to the time filter service and is kept in the address (`_g`), as on the list.
+- It refreshes until the user stops it (decided by the user). Stopping by itself when no span is in progress would miss
+  late spans, and the page can't tell whether an ordinary trace is complete.
+- The trace panel on the list page refreshes too (decided by the user). It follows the list's interval and has no control
+  of its own.
+- A refresh loads the spans and related logs. The selected span, filters, tab, timeline zoom and collapsed rows stay, and
+  nothing flashes. With a filter set, it also loads the whole trace, which colors and dependencies are derived from.
+- A tick is skipped while a request is still running, so slow queries don't pile up.
+- If a refresh fails, the last loaded trace stays, with a note and its time. The next one that works removes the note.
 
 ### Tests
 
