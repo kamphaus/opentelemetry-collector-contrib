@@ -48,12 +48,13 @@ type savedRun struct {
 	Attempt int    `json:"attempt"`
 	// Resource is a map value in OTLP's JSON format, which keeps the types of
 	// the attributes.
-	Resource  json.RawMessage     `json:"resource"`
-	Added     time.Time           `json:"added"`
-	Finished  time.Time           `json:"finished,omitzero"`
-	NoPolling bool                `json:"no_polling,omitempty"`
-	Run       spanState           `json:"run"`
-	Jobs      map[int64]spanState `json:"jobs,omitempty"`
+	Resource     json.RawMessage     `json:"resource"`
+	Added        time.Time           `json:"added"`
+	Finished     time.Time           `json:"finished,omitzero"`
+	NoPolling    bool                `json:"no_polling,omitempty"`
+	NotFoundSeen int                 `json:"not_found_seen,omitempty"`
+	Run          spanState           `json:"run"`
+	Jobs         map[int64]spanState `json:"jobs,omitempty"`
 }
 
 // eventStore saves entries of the list of open runs. A nil eventStore saves
@@ -302,17 +303,18 @@ func encodeRun(entry *runEntry) ([]byte, error) {
 		jobs[id] = *job
 	}
 	return json.Marshal(savedRun{
-		Version:   savedRunVersion,
-		Owner:     entry.Owner,
-		Repo:      entry.Repo,
-		RunID:     entry.Key.RunID,
-		Attempt:   entry.Key.Attempt,
-		Resource:  resource,
-		Added:     entry.Added,
-		Finished:  entry.Finished,
-		NoPolling: entry.NoPolling,
-		Run:       entry.Run,
-		Jobs:      jobs,
+		Version:      savedRunVersion,
+		Owner:        entry.Owner,
+		Repo:         entry.Repo,
+		RunID:        entry.Key.RunID,
+		Attempt:      entry.Key.Attempt,
+		Resource:     resource,
+		Added:        entry.Added,
+		Finished:     entry.Finished,
+		NoPolling:    entry.NoPolling,
+		NotFoundSeen: entry.NotFoundSeen,
+		Run:          entry.Run,
+		Jobs:         jobs,
 	})
 }
 
@@ -345,14 +347,15 @@ func decodeRun(key string, value []byte) (*runEntry, error) {
 		jobs[id] = &job
 	}
 	return &runEntry{
-		Owner:     saved.Owner,
-		Repo:      saved.Repo,
-		Key:       entryKey,
-		Resource:  resource.Map().AsRaw(),
-		Added:     saved.Added,
-		Finished:  saved.Finished,
-		NoPolling: saved.NoPolling,
-		Run:       saved.Run,
-		Jobs:      jobs,
+		Owner:        saved.Owner,
+		Repo:         saved.Repo,
+		Key:          entryKey,
+		Resource:     resource.Map().AsRaw(),
+		Added:        saved.Added,
+		Finished:     saved.Finished,
+		NoPolling:    saved.NoPolling,
+		NotFoundSeen: saved.NotFoundSeen,
+		Run:          saved.Run,
+		Jobs:         jobs,
 	}, nil
 }

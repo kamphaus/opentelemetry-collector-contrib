@@ -37,8 +37,8 @@ const (
 	jobStateInProgress = "in_progress"
 
 	// checksToConfirm is how many checks in a row must say that a run or job is
-	// completed, or not list a job, before that counts. Until then, the webhook
-	// may still be on its way.
+	// completed, not list a job, or not find a run, before that counts. Until
+	// then, the webhook may still be on its way, or access may come back.
 	checksToConfirm = 2
 )
 
@@ -99,10 +99,13 @@ type runEntry struct {
 	// Finished is since when nothing more is expected for the run and its known
 	// jobs, or zero if one of them is still open.
 	Finished time.Time
-	// NoPolling says that GitHub's API isn't asked about this run.
+	// NoPolling says that GitHub's API isn't asked about this run, because it
+	// didn't find it. A webhook of the run or of one of its jobs ends that.
 	NoPolling bool
-	Run       spanState
-	Jobs      map[int64]*spanState
+	// NotFoundSeen counts the checks in a row that didn't find the run.
+	NotFoundSeen int
+	Run          spanState
+	Jobs         map[int64]*spanState
 }
 
 // tracker keeps the list of open runs, and sends their events.
@@ -223,10 +226,11 @@ func (t *tracker) handleJob(ctx context.Context, res pcommon.Resource, e *github
 // must be locked. What checks counted before no longer matters.
 func (t *tracker) noteWebhook(entry *runEntry, s *spanState) {
 	s.Rev++
-	if !s.Dropped && s.DoneSeen == 0 && s.MissingSeen == 0 {
+	if !s.Dropped && s.DoneSeen == 0 && s.MissingSeen == 0 && !entry.NoPolling && entry.NotFoundSeen == 0 {
 		return
 	}
 	s.Dropped, s.DoneSeen, s.MissingSeen = false, 0, 0
+	entry.NoPolling, entry.NotFoundSeen = false, 0
 	entry.unsaved = true
 	entry.updateFinished(t.now())
 }
@@ -353,6 +357,7 @@ func (t *tracker) applyCheck(ctx context.Context, c runCheck, run *github.Workfl
 	for _, job := range entry.Jobs {
 		job.SentSinceCheck = false
 	}
+	entry.NotFoundSeen = 0
 	entry.updateFinished(t.now())
 	// Nearly every check changes a counter or SentSinceCheck.
 	entry.unsaved = true
@@ -483,16 +488,22 @@ func (t *tracker) lockKnownEntry(key runKey) *runEntry {
 	return entry
 }
 
-// stopPolling makes sure that GitHub's API is no longer asked about a run. Its
-// webhooks still count.
-func (t *tracker) stopPolling(key runKey) {
-	entry := t.lockKnownEntry(key)
+// noteNotFound records that GitHub's API doesn't know a run. After enough such
+// answers in a row, the API is no longer asked about it, and noteNotFound returns
+// true. An answer that may be older than a webhook doesn't count.
+func (t *tracker) noteNotFound(c runCheck) bool {
+	entry := t.lockKnownEntry(c.Key)
 	if entry == nil {
-		return
+		return false
 	}
-	entry.NoPolling = true
+	defer t.releaseEntry(entry)
+	if entry.changedSince(c) {
+		return false
+	}
+	entry.NotFoundSeen++
+	entry.NoPolling = entry.NotFoundSeen >= checksToConfirm
 	entry.unsaved = true
-	t.releaseEntry(entry)
+	return entry.NoPolling
 }
 
 // releaseEntry unlocks an entry, and saves it first if it changed.
@@ -546,6 +557,20 @@ func (t *tracker) removeOld(now time.Time) {
 func (e *runEntry) isOld(now time.Time) bool {
 	return now.Sub(e.Added) >= maxRunAge ||
 		!e.Finished.IsZero() && now.Sub(e.Finished) >= finishedRetention
+}
+
+// changedSince says whether a webhook came for the run or one of its jobs since the
+// check was created.
+func (e *runEntry) changedSince(c runCheck) bool {
+	if e.Run.Rev != c.RunRev {
+		return true
+	}
+	for id, job := range e.Jobs {
+		if rev, ok := c.JobRevs[id]; !ok || rev != job.Rev {
+			return true
+		}
+	}
+	return false
 }
 
 // countMissing counts the known jobs that a check didn't list, and drops those

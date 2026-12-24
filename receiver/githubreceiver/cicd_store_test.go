@@ -164,8 +164,8 @@ func TestStoreRoundTrip(t *testing.T) {
 		},
 		Added:     eventTime,
 		Finished:  eventTime.Add(time.Hour + time.Nanosecond),
-		NoPolling: true,
-		Run:       spanState{Started: true, Ended: true, Dropped: true, State: "executing", SentSinceCheck: true, DoneSeen: 1, MissingSeen: 2, Rev: 3},
+		NoPolling: true, NotFoundSeen: 2,
+		Run: spanState{Started: true, Ended: true, Dropped: true, State: "executing", SentSinceCheck: true, DoneSeen: 1, MissingSeen: 2, Rev: 3},
 		Jobs: map[int64]*spanState{
 			40685651258: {Started: true, State: "queued", Rev: 1},
 			40685651300: {Ended: true},

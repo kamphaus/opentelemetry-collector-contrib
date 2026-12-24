@@ -188,8 +188,11 @@ func (p *poller) check(ctx context.Context, c runCheck) {
 		p.stop(err)
 		return
 	case hasStatus(err, http.StatusNotFound):
-		logger.Warn("GitHub's API doesn't know this workflow run, or the credentials give no access to it; it's no longer asked about the run", zap.Error(err))
-		p.tracker.stopPolling(c.Key)
+		if p.tracker.noteNotFound(c) {
+			logger.Warn("GitHub's API doesn't know this workflow run, or the credentials give no access to it; it's no longer asked about the run until another webhook comes", zap.Error(err))
+		} else {
+			logger.Debug("GitHub's API didn't find a workflow run, trying again at the next check", zap.Error(err))
+		}
 	case err != nil:
 		logger.Warn("failed to ask GitHub's API about a workflow run, trying again at the next check", zap.Error(err))
 	default:

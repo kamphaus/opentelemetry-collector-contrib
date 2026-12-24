@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +81,7 @@ func TestUnfinished(t *testing.T) {
 	tr.entries[run1].Jobs[11] = &spanState{Started: true}
 	sendRun(t, tr, 2, 1, "completed")
 	sendRun(t, tr, 3, 1, "queued")
-	tr.stopPolling(runKey{RunID: 3, Attempt: 1})
+	tr.entries[runKey{RunID: 3, Attempt: 1}].NoPolling = true
 	sendRun(t, tr, 4, 1, "queued")
 	busy := tr.entries[runKey{RunID: 4, Attempt: 1}]
 
@@ -358,7 +359,7 @@ func TestWebhookDuringCheck(t *testing.T) {
 		tr, pipeline, c := setup(t)
 		delete(tr.entries, run1)
 		require.NoError(t, tr.applyCheck(t.Context(), c, apiRun(1, "in_progress"), nil))
-		tr.stopPolling(run1)
+		assert.False(t, tr.noteNotFound(c))
 		assert.Empty(t, pipeline.names())
 		assert.Empty(t, tr.entries, "it isn't added again")
 	})
@@ -372,10 +373,10 @@ func TestCheckOfRemovedEntry(t *testing.T) {
 	tr.entries[run1].removed = true
 
 	require.NoError(t, tr.applyCheck(t.Context(), c, apiRun(1, "in_progress"), nil))
-	tr.stopPolling(run1)
+	assert.False(t, tr.noteNotFound(c))
 
 	assert.Equal(t, []string{eventRunStarted}, pipeline.names())
-	assert.False(t, tr.entries[run1].NoPolling)
+	assert.Zero(t, tr.entries[run1].NotFoundSeen)
 }
 
 func TestRefusedEventsOfCheck(t *testing.T) {
@@ -521,13 +522,22 @@ func TestCheckIsSaved(t *testing.T) {
 	assert.Contains(t, ext.get("run/1/1"), `"10":{"started":true`)
 	assert.NotContains(t, ext.get("run/1/1"), "sent_since_check")
 
-	tr.stopPolling(run1)
+	sendRun(t, tr, 1, 1, "in_progress")
+	require.NoError(t, tr.store.writePending())
+	assert.NotContains(t, ext.get("run/1/1"), "done_seen", "a webhook's reset is saved, too")
+
+	assert.False(t, tr.noteNotFound(unfinishedRun(t, tr)))
+	require.NoError(t, tr.store.writePending())
+	assert.Contains(t, ext.get("run/1/1"), `"not_found_seen":1`)
+	assert.True(t, tr.noteNotFound(unfinishedRun(t, tr)))
 	require.NoError(t, tr.store.writePending())
 	assert.Contains(t, ext.get("run/1/1"), `"no_polling":true`)
 
-	sendRun(t, tr, 1, 1, "in_progress")
+	// This webhook leads to no event, so only the reset is a reason to save.
+	sendRun(t, tr, 1, 1, "queued")
 	require.NoError(t, tr.store.close(t.Context()))
-	assert.NotContains(t, ext.get("run/1/1"), "done_seen", "a webhook's reset is saved, too")
+	assert.NotContains(t, ext.get("run/1/1"), "no_polling")
+	assert.NotContains(t, ext.get("run/1/1"), "not_found_seen")
 }
 
 // fakeGitHub is GitHub's API for the runs of org/repo.
@@ -680,29 +690,88 @@ func TestPollNotFound(t *testing.T) {
 		t.Run(part, func(t *testing.T) {
 			api := newFakeGitHub(t)
 			tr, pipeline, clock := newTestTracker()
-			p, observed := newTestPoller(t, api, tr, clock)
+			p, _ := newTestPoller(t, api, tr, clock)
+			core, observed := observer.New(zapcore.DebugLevel)
+			p.logger = zap.New(core)
 			sendRun(t, tr, 1, 1, "queued")
 			sendRun(t, tr, 2, 1, "queued")
 			api.set(apiRun(1, "queued"))
 			api.set(apiRun(2, "queued"))
-			api.setIntercept(func(w http.ResponseWriter, r *http.Request) bool {
+			notFound := func(w http.ResponseWriter, r *http.Request) bool {
 				if r.PathValue("run") != "1" || part == "jobs" && !strings.HasSuffix(r.URL.Path, "/jobs") {
 					return false
 				}
 				http.Error(w, `{"message": "Not Found"}`, http.StatusNotFound)
 				return true
-			})
+			}
+			// check returns the runs that were asked about, and the levels of
+			// the logs about run 1.
+			check := func() (calls []string, levels []zapcore.Level) {
+				p.checkAll(t.Context())
+				for _, log := range observed.TakeAll() {
+					assert.EqualValues(t, 1, log.ContextMap()["run_id"])
+					levels = append(levels, log.Level)
+				}
+				for _, call := range api.takeCalls() {
+					if strings.HasPrefix(call, "run ") {
+						calls = append(calls, call)
+					}
+				}
+				return calls, levels
+			}
+			assertCheck := func(polled bool, want ...zapcore.Level) {
+				t.Helper()
+				calls, levels := check()
+				assert.Contains(t, calls, "run 2")
+				assert.Equal(t, polled, slices.Contains(calls, "run 1"))
+				assert.Equal(t, want, levels)
+			}
 
-			p.checkAll(t.Context())
-			require.Equal(t, 1, observed.Len())
-			assert.EqualValues(t, 1, observed.All()[0].ContextMap()["run_id"])
-			api.takeCalls()
-			p.checkAll(t.Context())
+			// An answer in between starts the count again.
+			api.setIntercept(notFound)
+			assertCheck(true, zapcore.DebugLevel)
+			api.setIntercept(nil)
+			assertCheck(true)
+			api.setIntercept(notFound)
+			assertCheck(true, zapcore.DebugLevel)
+			assertCheck(true, zapcore.WarnLevel)
+			assertCheck(false)
 
-			assert.Equal(t, []string{"run 2", "jobs 2"}, api.takeCalls())
-			assert.Equal(t, 1, observed.Len())
+			// A webhook does so, too, and the run is polled again.
 			sendRun(t, tr, 1, 1, "in_progress")
-			assert.Equal(t, []string{eventRunStarted, eventRunStarted, eventRunProgress, eventRunProgress}, pipeline.names(), "webhooks still count")
+			assert.Contains(t, pipeline.names(), eventRunProgress, "webhooks still count")
+			assertCheck(true, zapcore.DebugLevel)
+			sendJob(t, tr, 10, "queued")
+			assertCheck(true, zapcore.DebugLevel)
+			assertCheck(true, zapcore.WarnLevel)
+			sendJob(t, tr, 10, "queued")
+			assertCheck(true, zapcore.DebugLevel)
+			api.setIntercept(nil)
+			assertCheck(true)
+		})
+	}
+}
+
+// The answer may be older than the webhook.
+func TestNotFoundDuringWebhook(t *testing.T) {
+	for name, webhook := range map[string]func(*testing.T, *tracker){
+		"run":     func(t *testing.T, tr *tracker) { sendRun(t, tr, 1, 1, "in_progress") },
+		"job":     func(t *testing.T, tr *tracker) { sendJob(t, tr, 10, "in_progress") },
+		"new job": func(t *testing.T, tr *tracker) { sendJob(t, tr, 11, "queued") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr, _, _ := newTestTracker()
+			sendRun(t, tr, 1, 1, "queued")
+			sendJob(t, tr, 10, "queued")
+			c := unfinishedRun(t, tr)
+			assert.False(t, tr.noteNotFound(c))
+			assert.Equal(t, 1, tr.entries[run1].NotFoundSeen)
+
+			webhook(t, tr)
+
+			assert.False(t, tr.noteNotFound(c))
+			assert.Zero(t, tr.entries[run1].NotFoundSeen)
+			unfinishedRun(t, tr)
 		})
 	}
 }
