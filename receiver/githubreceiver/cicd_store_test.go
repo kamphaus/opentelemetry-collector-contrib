@@ -8,8 +8,10 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,11 +45,13 @@ type testStorage struct {
 	component.StartFunc
 	component.ShutdownFunc
 
-	// onWrite is called before each write, with its context and the keys it sets
-	// and deletes. The write fails if it returns an error.
-	onWrite func(ctx context.Context, set, deleted []string) error
+	// onWrite is called before each write, with its keys. The write fails if it
+	// returns an error.
+	onWrite func(keys []string) error
 	// failGet is the key that can't be read.
 	failGet string
+
+	// The fields above must not change while the store is running.
 
 	mu     sync.Mutex
 	data   map[string]string
@@ -78,17 +82,13 @@ func (s *testStorage) Delete(ctx context.Context, key string) error {
 	return s.Batch(ctx, storage.DeleteOperation(key))
 }
 
-func (s *testStorage) Batch(ctx context.Context, ops ...*storage.Operation) error {
+func (s *testStorage) Batch(_ context.Context, ops ...*storage.Operation) error {
 	if s.onWrite != nil {
-		var set, deleted []string
+		keys := make([]string, 0, len(ops))
 		for _, op := range ops {
-			if op.Type == storage.Set {
-				set = append(set, op.Key)
-			} else {
-				deleted = append(deleted, op.Key)
-			}
+			keys = append(keys, op.Key)
 		}
-		if err := s.onWrite(ctx, set, deleted); err != nil {
+		if err := s.onWrite(keys); err != nil {
 			return err
 		}
 	}
@@ -125,6 +125,12 @@ func (s *testStorage) keys() []string {
 	return keys
 }
 
+func (s *testStorage) get(key string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data[key]
+}
+
 func openTestStore(t *testing.T, ext component.Component, logger *zap.Logger) *eventStore {
 	host := storagetest.NewStorageHost().WithExtension(storageID, ext)
 	store, err := newEventStore(t.Context(), host, storageID, receiverID, logger)
@@ -132,12 +138,13 @@ func openTestStore(t *testing.T, ext component.Component, logger *zap.Logger) *e
 	return store
 }
 
-// newStoredTracker returns a tracker with a store, and what it logs.
+// newStoredTracker returns a tracker with a store, and what they log. The store
+// isn't started, so a test decides itself when it writes.
 func newStoredTracker(t *testing.T, ext component.Component) (*tracker, *logsPipeline, *testClock, *observer.ObservedLogs) {
 	core, observed := observer.New(zapcore.WarnLevel)
 	tr, pipeline, clock := newTestTracker()
 	tr.logger = zap.New(core)
-	tr.useStore(t.Context(), openTestStore(t, ext, tr.logger))
+	tr.store = openTestStore(t, ext, tr.logger)
 	return tr, pipeline, clock, observed
 }
 
@@ -173,9 +180,10 @@ func TestStoreRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 	for _, entry := range []*runEntry{want, removed, other} {
-		require.NoError(t, store.save(t.Context(), entry))
+		store.save(entry)
 	}
-	require.NoError(t, store.remove(t.Context(), removed.Key))
+	require.NoError(t, store.writePending())
+	store.remove(removed.Key)
 	require.NoError(t, store.close(t.Context()))
 
 	store = openTestStore(t, storagetest.NewFileBackedStorageExtension("test", dir), zap.NewNop())
@@ -183,7 +191,10 @@ func TestStoreRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []*runEntry{want, other}, entries)
 	added := &runEntry{Key: runKey{RunID: 2, Attempt: 1}, Resource: map[string]any{}, Jobs: map[int64]*spanState{}}
-	require.NoError(t, store.save(t.Context(), added))
+	store.save(added)
+	require.NoError(t, store.close(t.Context()))
+
+	store = openTestStore(t, storagetest.NewFileBackedStorageExtension("test", dir), zap.NewNop())
 	entries, err = store.load(t.Context())
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []*runEntry{want, other, added}, entries, "a new entry doesn't replace the loaded ones")
@@ -194,7 +205,7 @@ func TestStoreRoundTrip(t *testing.T) {
 func TestStoredFormat(t *testing.T) {
 	ext := &testStorage{}
 	store := openTestStore(t, ext, zap.NewNop())
-	require.NoError(t, store.save(t.Context(), &runEntry{
+	store.save(&runEntry{
 		Owner:    "org",
 		Repo:     "repo",
 		Key:      runKey{RunID: 2, Attempt: 1},
@@ -202,8 +213,9 @@ func TestStoredFormat(t *testing.T) {
 		Added:    eventTime,
 		Run:      spanState{Started: true, State: "pending", Rev: 1},
 		Jobs:     map[int64]*spanState{10: {Ended: true}},
-	}))
-	require.NoError(t, store.save(t.Context(), &runEntry{Key: runKey{RunID: 1, Attempt: 3}}))
+	})
+	store.save(&runEntry{Key: runKey{RunID: 1, Attempt: 3}})
+	require.NoError(t, store.writePending())
 
 	assert.ElementsMatch(t, []string{"runs", "run/1/3", "run/2/1"}, ext.keys())
 	assert.JSONEq(t, `["run/1/3", "run/2/1"]`, ext.data["runs"])
@@ -225,16 +237,20 @@ func TestNilStore(t *testing.T) {
 	entries, err := store.load(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, entries)
-	require.NoError(t, store.save(t.Context(), &runEntry{}))
-	require.NoError(t, store.remove(t.Context(), runKey{}))
+	store.start()
+	store.save(&runEntry{})
+	store.remove(runKey{})
 	require.NoError(t, store.close(t.Context()))
 }
 
 func TestUnreadableEntry(t *testing.T) {
 	const valid = `{"version": 1, "run_id": 1, "attempt": 1, "resource": {"kvlistValue": {}}}`
 	tests := []struct {
-		name  string
-		value string // the entry isn't stored if it's empty
+		name    string
+		value   string // the entry isn't stored if it's empty
+		failGet string
+		// wantStored says whether the entry is still stored afterwards.
+		wantStored bool
 	}{
 		{name: "missing"},
 		{name: "not JSON", value: "{"},
@@ -243,44 +259,44 @@ func TestUnreadableEntry(t *testing.T) {
 		{name: "other run", value: strings.Replace(valid, `"run_id": 1`, `"run_id": 3`, 1)},
 		{name: "no resource", value: `{"version": 1, "run_id": 1, "attempt": 1}`},
 		{name: "resource isn't a map", value: strings.Replace(valid, `{"kvlistValue": {}}`, `{"stringValue": "a"}`, 1)},
-	}
-	check := func(t *testing.T, ext *testStorage) {
-		core, observed := observer.New(zapcore.WarnLevel)
-		entries, err := openTestStore(t, ext, zap.New(core)).load(t.Context())
-
-		require.NoError(t, err)
-		require.Len(t, entries, 1)
-		assert.Equal(t, runKey{RunID: 2, Attempt: 1}, entries[0].Key)
-		require.Equal(t, 1, observed.Len())
-		assert.Equal(t, zapcore.WarnLevel, observed.All()[0].Level)
-		assert.Equal(t, "run/1/1", observed.All()[0].ContextMap()["key"])
-
-		// It's gone for good, so there is no warning at the next start.
-		assert.ElementsMatch(t, []string{"runs", "run/2/1"}, ext.keys())
-		assert.JSONEq(t, `["run/2/1"]`, ext.data["runs"])
-	}
-	newStorage := func(value string) *testStorage {
-		ext := &testStorage{data: map[string]string{
-			"runs":    `["run/1/1", "run/2/1"]`,
-			"run/2/1": strings.Replace(valid, `"run_id": 1`, `"run_id": 2`, 1),
-		}}
-		if value != "" {
-			ext.data["run/1/1"] = value
-		}
-		return ext
+		{name: "reading fails", value: valid, failGet: "run/1/1", wantStored: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) { check(t, newStorage(tt.value)) })
+		t.Run(tt.name, func(t *testing.T) {
+			ext := &testStorage{failGet: tt.failGet, data: map[string]string{
+				"runs":    `["run/1/1", "run/2/1"]`,
+				"run/2/1": strings.Replace(valid, `"run_id": 1`, `"run_id": 2`, 1),
+			}}
+			if tt.value != "" {
+				ext.data["run/1/1"] = tt.value
+			}
+			core, observed := observer.New(zapcore.WarnLevel)
+			store := openTestStore(t, ext, zap.New(core))
+			entries, err := store.load(t.Context())
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+			assert.Equal(t, runKey{RunID: 2, Attempt: 1}, entries[0].Key)
+			require.Equal(t, 1, observed.Len())
+			assert.Equal(t, zapcore.WarnLevel, observed.All()[0].Level)
+			assert.Equal(t, "run/1/1", observed.All()[0].ContextMap()["key"])
+
+			// The next start sees what is left, also after other changes.
+			store.save(&runEntry{Key: runKey{RunID: 3, Attempt: 1}})
+			require.NoError(t, store.close(t.Context()))
+			if tt.wantStored {
+				assert.JSONEq(t, `["run/1/1", "run/2/1", "run/3/1"]`, ext.data["runs"])
+				assert.Equal(t, tt.value, ext.data["run/1/1"])
+			} else {
+				assert.JSONEq(t, `["run/2/1", "run/3/1"]`, ext.data["runs"])
+				assert.NotContains(t, ext.keys(), "run/1/1")
+			}
+		})
 	}
-	t.Run("read fails", func(t *testing.T) {
-		ext := newStorage(valid)
-		ext.failGet = "run/1/1"
-		check(t, ext)
-	})
 	t.Run("valid", func(t *testing.T) {
-		entries, err := openTestStore(t, newStorage(valid), zap.NewNop()).load(t.Context())
+		ext := &testStorage{data: map[string]string{"runs": `["run/1/1"]`, "run/1/1": valid}}
+		entries, err := openTestStore(t, ext, zap.NewNop()).load(t.Context())
 		require.NoError(t, err)
-		assert.Len(t, entries, 2, "the other cases must fail for their own reason only")
+		assert.Len(t, entries, 1, "the other cases must fail for their own reason only")
 	})
 }
 
@@ -291,11 +307,13 @@ func TestUnreadableIndex(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			tr, pipeline, _, observed := newStoredTracker(t, ext)
+			tr.useStore(t.Context(), tr.store)
 			require.Equal(t, 1, observed.Len())
 			assert.Empty(t, tr.entries)
 
 			sendRun(t, tr, 1, 1, "queued")
 			assert.Equal(t, []string{eventRunStarted}, pipeline.names())
+			require.NoError(t, tr.store.close(t.Context()))
 			assert.JSONEq(t, `["run/1/1"]`, ext.data["runs"])
 		})
 	}
@@ -404,12 +422,12 @@ func TestStorageUnusedWithoutEvents(t *testing.T) {
 func TestStorageFailure(t *testing.T) {
 	cfg := newCICDEventsTestConfig(t)
 	cfg.WebHook.CICDEvents.Storage = &storageID
-	fails := true
-	ext := &testStorage{onWrite: func(context.Context, []string, []string) error {
-		if fails {
-			return errStorage
+	var recovered atomic.Bool
+	ext := &testStorage{onWrite: func([]string) error {
+		if recovered.Load() {
+			return nil
 		}
-		return nil
+		return errStorage
 	}}
 	core, observed := observer.New(zapcore.WarnLevel)
 	sink := new(consumertest.LogsSink)
@@ -418,161 +436,227 @@ func TestStorageFailure(t *testing.T) {
 	assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_run", testRunWebhook(1, 1, "queued")))
 	assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_run", testRunWebhook(1, 1, "in_progress")))
 	assert.Equal(t, 2, sink.LogRecordCount(), "the list in memory still works")
-	assert.Equal(t, 2, observed.Len())
+	require.Eventually(t, func() bool { return observed.Len() > 0 }, 10*time.Second, time.Millisecond)
 	assert.Empty(t, ext.keys())
 
-	// What couldn't be saved is saved later, also if nothing else changes.
-	fails = false
-	assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_run", testRunWebhook(1, 1, "queued")))
+	// What couldn't be saved is saved at the latest when the receiver stops.
+	recovered.Store(true)
+	require.NoError(t, r.Shutdown(t.Context()))
 	assert.ElementsMatch(t, []string{"runs", "run/1/1"}, ext.keys())
 	assert.Contains(t, ext.data["run/1/1"], "executing")
-	require.NoError(t, r.Shutdown(t.Context()))
 	assert.Equal(t, 1, ext.closed)
+}
+
+// The responses must not depend on how slow the storage is. The server's
+// default write timeout is 500ms.
+func TestBlockedStorage(t *testing.T) {
+	cfg := newCICDEventsTestConfig(t)
+	cfg.WebHook.CICDEvents.Storage = &storageID
+	writing, unblocked := make(chan struct{}), make(chan struct{})
+	signalWriting := sync.OnceFunc(func() { close(writing) })
+	unblock := sync.OnceFunc(func() { close(unblocked) })
+	ext := &testStorage{onWrite: func([]string) error {
+		signalWriting()
+		<-unblocked
+		return nil
+	}}
+	core, observed := observer.New(zapcore.WarnLevel)
+	r := startTestReceiver(t, cfg, storagetest.NewStorageHost().WithExtension(storageID, ext), zap.New(core), new(consumertest.LogsSink))
+	defer func() { assert.NoError(t, r.Shutdown(t.Context())) }()
+	defer unblock()
+
+	url := webhookURL(cfg)
+	assert.Equal(t, http.StatusOK, postWebhook(t, url, "workflow_run", testRunWebhook(1, 1, "queued")))
+	<-writing
+	assert.Equal(t, http.StatusOK, postWebhook(t, url, "workflow_run", testRunWebhook(1, 1, "in_progress")))
+	assert.Equal(t, http.StatusOK, postWebhook(t, url, "workflow_job", testJobWebhook(10, "completed")))
+	assert.Equal(t, http.StatusOK, postWebhook(t, url, "workflow_run", testRunWebhook(2, 1, "queued")))
+	assert.Empty(t, ext.keys())
+
+	unblock()
+	assert.Eventually(t, func() bool {
+		run := ext.get("run/1/1")
+		return strings.Contains(run, "executing") && strings.Contains(run, `"ended":true`) && ext.get("run/2/1") != ""
+	}, 10*time.Second, time.Millisecond)
+	assert.JSONEq(t, `["run/1/1", "run/2/1"]`, ext.get("runs"))
+	assert.Zero(t, observed.Len())
 }
 
 func TestSaveOnlyChanges(t *testing.T) {
 	var writes [][]string
-	tr, pipeline, _, _ := newStoredTracker(t, &testStorage{onWrite: func(_ context.Context, set, _ []string) error {
-		writes = append(writes, set)
+	tr, pipeline, _, _ := newStoredTracker(t, &testStorage{onWrite: func(keys []string) error {
+		writes = append(writes, keys)
 		return nil
 	}})
+	run := func(status string) func() error {
+		return func() error { return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, status)) }
+	}
+	job := func(status string) func() error {
+		return func() error { return tr.handleJob(t.Context(), testResource("repo"), testJobWebhook(10, status)) }
+	}
 	steps := []struct {
-		name   string
-		refuse bool
-		send   func() error
-		want   [][]string
+		name      string
+		refuse    bool
+		send      func() error
+		wantWrite bool
 	}{
-		{name: "new run, refused", refuse: true, send: func() error {
-			return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "queued"))
-		}, want: [][]string{{"run/1/1", "runs"}}},
-		{name: "refused again", refuse: true, send: func() error {
-			return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "queued"))
-		}},
-		{name: "accepted", send: func() error {
-			return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "in_progress"))
-		}, want: [][]string{{"run/1/1"}}},
-		{name: "no event", send: func() error {
-			return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "queued"))
-		}},
-		{name: "event without a change", send: func() error {
-			return tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "in_progress"))
-		}},
-		{name: "new job, refused", refuse: true, send: func() error {
-			return tr.handleJob(t.Context(), testResource("repo"), testJobWebhook(10, "queued"))
-		}, want: [][]string{{"run/1/1"}}},
-		{name: "job ended", send: func() error {
-			return tr.handleJob(t.Context(), testResource("repo"), testJobWebhook(10, "completed"))
-		}, want: [][]string{{"run/1/1"}}},
+		{name: "new run, refused", refuse: true, send: run("queued"), wantWrite: true},
+		{name: "refused again", refuse: true, send: run("queued")},
+		{name: "accepted", send: run("in_progress"), wantWrite: true},
+		{name: "no event", send: run("queued")},
+		{name: "event without a change", send: run("in_progress")},
+		{name: "new job, refused", refuse: true, send: job("queued"), wantWrite: true},
+		{name: "job ended", send: job("completed"), wantWrite: true},
 	}
 	for _, step := range steps {
 		writes, pipeline.refuse = nil, step.refuse
 		err := step.send()
+		require.NoError(t, tr.store.writePending())
 		assert.Equal(t, step.refuse, err != nil, step.name)
-		assert.Equal(t, step.want, writes, step.name)
+		if step.wantWrite {
+			assert.Equal(t, [][]string{{"run/1/1", "runs"}}, writes, step.name)
+		} else {
+			assert.Empty(t, writes, step.name)
+		}
 	}
 }
 
-// A client that hangs up, or a storage that hangs, must not decide what is saved.
-func TestSaveContext(t *testing.T) {
-	saved := false
-	tr, _, _, _ := newStoredTracker(t, &testStorage{onWrite: func(ctx context.Context, _, _ []string) error {
-		saved = true
-		assert.NoError(t, ctx.Err())
-		_, ok := ctx.Deadline()
-		assert.True(t, ok)
-		return nil
-	}})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+// A failed write is repeated, but not over changes that came in meanwhile.
+func TestFailedWrite(t *testing.T) {
+	entry := func(runID int64, owner string) *runEntry {
+		return &runEntry{Key: runKey{RunID: runID, Attempt: 1}, Owner: owner}
+	}
+	ext := &testStorage{}
+	store := openTestStore(t, ext, zap.NewNop())
+	store.save(entry(1, "stored"))
+	store.save(entry(2, "stored"))
+	require.NoError(t, store.writePending())
 
-	require.NoError(t, tr.handleRun(ctx, testResource("repo"), testRunWebhook(1, 1, "queued")))
-	assert.True(t, saved)
+	store.save(entry(1, "old"))
+	store.remove(runKey{RunID: 2, Attempt: 1})
+	store.save(entry(3, "old"))
+	store.save(entry(4, "old"))
+	ext.onWrite = func([]string) error {
+		// If the store were locked during a write, this would never return.
+		store.save(entry(1, "new"))
+		store.save(entry(2, "new"))
+		store.remove(runKey{RunID: 3, Attempt: 1})
+		return errStorage
+	}
+	require.ErrorIs(t, store.writePending(), errStorage)
+	assert.JSONEq(t, `["run/1/1", "run/2/1"]`, ext.data["runs"])
+
+	ext.onWrite = nil
+	require.NoError(t, store.writePending())
+	assert.JSONEq(t, `["run/1/1", "run/2/1", "run/4/1"]`, ext.data["runs"])
+	assert.ElementsMatch(t, []string{"runs", "run/1/1", "run/2/1", "run/4/1"}, ext.keys())
+	assert.Contains(t, ext.data["run/1/1"], "new")
+	assert.Contains(t, ext.data["run/2/1"], "new")
+	assert.Contains(t, ext.data["run/4/1"], "old")
 }
 
 func TestOldEntryIsRemovedFromStorage(t *testing.T) {
-	ext := &testStorage{}
-	tr, _, clock, observed := newStoredTracker(t, ext)
-	sendRun(t, tr, 1, 1, "completed")
-	sendRun(t, tr, 2, 1, "queued")
-	clock.advance(time.Hour)
-	ext.onWrite = func(_ context.Context, _, deleted []string) error {
-		if assert.True(t, tr.mu.TryLock(), "storage must not hold up all runs") {
-			tr.mu.Unlock()
-		}
-		if len(deleted) > 0 {
-			assert.JSONEq(t, `["run/1/1", "run/2/1"]`, ext.data["runs"])
-			assert.Contains(t, ext.data["run/2/1"], "executing", "the webhook's own event goes first")
-		}
-		return nil
-	}
+	t.Run("webhook of another run", func(t *testing.T) {
+		ext := &testStorage{}
+		tr, _, clock, _ := newStoredTracker(t, ext)
+		sendRun(t, tr, 1, 1, "completed")
+		require.NoError(t, tr.store.writePending())
+		clock.advance(time.Hour)
+		sendRun(t, tr, 2, 1, "queued")
+		require.NoError(t, tr.store.writePending())
+		assert.ElementsMatch(t, []string{"runs", "run/2/1"}, ext.keys())
+	})
 
-	sendRun(t, tr, 2, 1, "in_progress")
+	t.Run("webhook of the same run", func(t *testing.T) {
+		ext := &testStorage{}
+		tr, _, clock, _ := newStoredTracker(t, ext)
+		sendRun(t, tr, 1, 1, "completed")
+		clock.advance(time.Hour)
+		sendRun(t, tr, 1, 1, "queued")
+		require.NoError(t, tr.store.writePending())
+		assert.Contains(t, ext.data["run/1/1"], "pending", "the new entry is saved")
+	})
 
-	assert.ElementsMatch(t, []string{"runs", "run/2/1"}, ext.keys())
-	assert.JSONEq(t, `["run/2/1"]`, ext.data["runs"])
-	assert.Zero(t, observed.Len())
+	t.Run("at the start", func(t *testing.T) {
+		ext := &testStorage{}
+		tr, _, _, _ := newStoredTracker(t, ext)
+		sendRun(t, tr, 1, 1, "completed")
+		sendRun(t, tr, 2, 1, "queued")
+		require.NoError(t, tr.store.writePending())
+
+		restarted, _, clock := newTestTracker()
+		clock.advance(time.Hour)
+		restarted.useStore(t.Context(), openTestStore(t, ext, zap.NewNop()))
+		require.NoError(t, restarted.store.close(t.Context()))
+		assert.Len(t, restarted.entries, 1)
+		assert.Contains(t, restarted.entries, runKey{RunID: 2, Attempt: 1})
+		assert.ElementsMatch(t, []string{"runs", "run/2/1"}, ext.keys())
+	})
 }
 
-func TestFailedRemoval(t *testing.T) {
-	ext := &testStorage{}
-	tr, _, clock, observed := newStoredTracker(t, ext)
+// If a new entry could be added before the old one's delete is queued, the delete
+// could undo the save of the new entry.
+func TestDeleteIsQueuedBeforeNewEntry(t *testing.T) {
+	tr, _, clock, _ := newStoredTracker(t, &testStorage{})
+	key := runKey{RunID: 1, Attempt: 1}
 	sendRun(t, tr, 1, 1, "completed")
+	entry := tr.entries[key]
 	clock.advance(time.Hour)
-	ext.onWrite = func(_ context.Context, _, deleted []string) error {
-		if len(deleted) > 0 {
-			return errStorage
-		}
-		return nil
-	}
 
+	// A closed store logs changes instead of queueing them, so the hook runs at
+	// the very moment at which the delete would be queued. The first log entry is
+	// the delete, the second one the save of run 2.
+	require.NoError(t, tr.store.close(t.Context()))
+	checked := false
+	core, observed := observer.New(zapcore.WarnLevel)
+	tr.store.logger = zap.New(core, zap.Hooks(func(zapcore.Entry) error {
+		if !checked && tr.mu.TryLock() {
+			defer tr.mu.Unlock()
+			assert.Same(t, entry, tr.entries[key], "a new entry can already be added")
+		}
+		checked = true
+		return nil
+	}))
 	sendRun(t, tr, 2, 1, "queued")
 
-	assert.NotContains(t, tr.entries, runKey{RunID: 1, Attempt: 1})
-	assert.Equal(t, 1, observed.Len())
-	assert.ElementsMatch(t, []string{"runs", "run/1/1", "run/2/1"}, ext.keys())
-
-	// The next start tries again.
-	ext.onWrite = nil
-	restarted, _, _ := newTestTracker()
-	restarted.now = clock.now
-	restarted.useStore(t.Context(), openTestStore(t, ext, zap.NewNop()))
-	assert.Len(t, restarted.entries, 1)
-	assert.Contains(t, restarted.entries, runKey{RunID: 2, Attempt: 1})
-	assert.ElementsMatch(t, []string{"runs", "run/2/1"}, ext.keys())
+	require.Equal(t, 2, observed.Len())
+	assert.Equal(t, "run/1/1", observed.All()[0].ContextMap()["key"])
+	assert.Equal(t, "run/2/1", observed.All()[1].ContextMap()["key"])
+	assert.NotContains(t, tr.entries, key)
 }
 
-// A webhook of a run whose old entry is being removed gets a new entry, and the
-// removal doesn't delete what is saved for it.
-func TestNewEntryDuringRemoval(t *testing.T) {
-	ext := &testStorage{}
-	tr, pipeline, clock, _ := newStoredTracker(t, ext)
-	sendRun(t, tr, 1, 1, "completed")
-	clock.advance(time.Hour)
-
-	removing, release := make(chan struct{}), make(chan struct{})
-	ext.onWrite = func(_ context.Context, _, deleted []string) error {
-		if len(deleted) > 0 {
-			close(removing)
-			<-release
+// The client must not be closed during a write, however long that takes.
+func TestCloseDuringBlockedWrite(t *testing.T) {
+	writing, unblock := make(chan struct{}), make(chan struct{})
+	var blocks atomic.Bool
+	blocks.Store(true)
+	ext := &testStorage{onWrite: func([]string) error {
+		// Only the first write blocks, so that nothing else delays closing the client.
+		if blocks.CompareAndSwap(true, false) {
+			close(writing)
+			<-unblock
 		}
 		return nil
-	}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		assert.NoError(t, tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(2, 1, "queued")))
-	})
-	<-removing
-	wg.Go(func() {
-		assert.NoError(t, tr.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "queued")))
-	})
-	close(release)
-	wg.Wait()
+	}}
+	store := openTestStore(t, ext, zap.NewNop())
+	store.start()
+	store.save(&runEntry{Key: runKey{RunID: 1, Attempt: 1}})
+	<-writing
+	store.save(&runEntry{Key: runKey{RunID: 2, Attempt: 1}})
 
-	assert.ElementsMatch(t, []string{eventRunEnded, eventRunStarted, eventRunStarted}, pipeline.names())
-	assert.Len(t, tr.entries, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, store.close(ctx), context.DeadlineExceeded)
+	closed := func() int {
+		ext.mu.Lock()
+		defer ext.mu.Unlock()
+		return ext.closed
+	}
+	assert.Zero(t, closed())
+
+	close(unblock)
+	assert.Eventually(t, func() bool { return closed() == 1 }, 10*time.Second, time.Millisecond)
 	assert.ElementsMatch(t, []string{"runs", "run/1/1", "run/2/1"}, ext.keys())
-	assert.Contains(t, ext.data["run/1/1"], "pending")
-	assert.JSONEq(t, `["run/1/1", "run/2/1"]`, ext.data["runs"])
 }
 
 func TestStoreClosedIfStartFails(t *testing.T) {
@@ -592,33 +676,63 @@ func TestStoreClosedIfStartFails(t *testing.T) {
 	assert.Equal(t, 1, ext.closed)
 }
 
-// The server doesn't wait for its handlers when it's closed.
-func TestShutdownDuringWebhook(t *testing.T) {
-	ext := &testStorage{}
-	sending, release := make(chan struct{}), make(chan struct{})
+// startBlockedWebhook starts a receiver with the storage and gives it a webhook,
+// which waits in the logs pipeline until release is called. The channel is closed
+// when the webhook was handled.
+func startBlockedWebhook(t *testing.T, ext *testStorage) (gtr *githubTracesReceiver, observed *observer.ObservedLogs, release func(), handled chan struct{}) {
+	sending, released := make(chan struct{}), make(chan struct{})
 	logs, err := consumer.NewLogs(func(context.Context, plog.Logs) error {
 		close(sending)
-		<-release
+		<-released
 		return nil
 	})
 	require.NoError(t, err)
 	core, observed := observer.New(zapcore.WarnLevel)
-	gtr := newCICDEventsTestReceiver(t, nil, logs)
+	gtr = newCICDEventsTestReceiver(t, nil, logs)
+	gtr.logger = zap.New(core)
 	gtr.cfg.WebHook.ServerConfig.NetAddr.Endpoint = "localhost:0"
 	gtr.cfg.WebHook.CICDEvents.Storage = &storageID
-	gtr.tracker.logger = zap.New(core)
 	require.NoError(t, gtr.Start(t.Context(), storagetest.NewStorageHost().WithExtension(storageID, ext)))
 
-	handled := make(chan error, 1)
+	req := newWebhookRequest(t, "workflow_run", testRunWebhook(1, 1, "completed"))
+	handled = make(chan struct{})
 	go func() {
-		handled <- gtr.tracker.handleRun(t.Context(), testResource("repo"), testRunWebhook(1, 1, "queued"))
+		defer close(handled)
+		gtr.handleReq(httptest.NewRecorder(), req)
 	}()
 	<-sending
-	require.NoError(t, gtr.Shutdown(t.Context()))
-	assert.Equal(t, 1, ext.closed)
-	close(release)
+	return gtr, observed, func() { close(released) }, handled
+}
 
-	require.NoError(t, <-handled)
-	assert.Equal(t, 1, observed.Len())
-	assert.Empty(t, ext.keys(), "nothing is written to a closed storage")
+// Otherwise the ended event would be forgotten, and the run would go on after
+// the next start.
+func TestShutdownWaitsForWebhook(t *testing.T) {
+	ext := &testStorage{}
+	gtr, observed, release, handled := startBlockedWebhook(t, ext)
+
+	time.AfterFunc(50*time.Millisecond, release)
+	require.NoError(t, gtr.Shutdown(t.Context()))
+	<-handled
+
+	assert.Contains(t, ext.data["run/1/1"], `"ended":true`)
+	assert.Zero(t, observed.Len())
+}
+
+func TestShutdownDuringSlowWebhook(t *testing.T) {
+	ext := &testStorage{}
+	gtr, observed, release, handled := startBlockedWebhook(t, ext)
+
+	// The wait for the webhook uses up the context. So whether closing the store
+	// is also cut short is a matter of luck, and the error doesn't matter here.
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_ = gtr.Shutdown(ctx)
+	assert.Less(t, time.Since(start), handlerTimeout)
+	assert.Equal(t, 1, observed.Len(), "it says that a webhook is still being handled")
+	release()
+	<-handled
+
+	assert.Equal(t, 2, observed.Len(), "the change is dropped with a log entry")
+	assert.Empty(t, ext.keys())
 }

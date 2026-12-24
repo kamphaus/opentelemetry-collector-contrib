@@ -484,17 +484,17 @@ func TestRemoveEntryWhileWaiting(t *testing.T) {
 	}
 	locked := make(chan *runEntry, 1)
 	go func() {
-		e := tr.lockEntry(t.Context(), key, testRepo(), testResource("repo"))
+		e := tr.lockEntry(key, testRepo(), testResource("repo"))
 		e.mu.Unlock()
 		locked <- e
 	}()
 	<-inGetOrAdd
 	tr.mu.Lock()
 	assert.Same(t, entry, tr.entries[key])
+	// This is what removeOld does.
+	entry.removed = true
+	delete(tr.entries, key)
 	tr.mu.Unlock()
-
-	// The entry isn't old, so only the mark tells the goroutine that it's gone.
-	tr.removeEntry(t.Context(), entry)
 	entry.mu.Unlock()
 
 	got := <-locked

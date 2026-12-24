@@ -32,6 +32,9 @@ var (
 	errSendCICDEvent = errors.New("failed to send CI/CD event")
 )
 
+// handlerTimeout is how long Shutdown waits for webhooks that are being handled.
+const handlerTimeout = 5 * time.Second
+
 const healthyResponse = `{"text": "GitHub receiver webhook is healthy"}`
 
 // githubTracesReceiver receives GitHub webhooks. Despite its name, it serves
@@ -48,6 +51,9 @@ type githubTracesReceiver struct {
 	ghClient      *github.Client
 	// tracker decides on the CI/CD events. It's only used if sendsCICDEvents.
 	tracker *tracker
+	// handling is read-locked while a webhook is handled. A WaitGroup doesn't
+	// work, as handlers can still start while Shutdown waits.
+	handling sync.RWMutex
 }
 
 func newTracesReceiver(
@@ -169,14 +175,40 @@ func (gtr *githubTracesReceiver) Shutdown(ctx context.Context) error {
 		gtr.shutdownWG.Wait()
 	}
 
-	// A webhook that is still being handled can't save its changes any more. That
-	// is logged, and at worst its event is sent again after the next start.
+	if gtr.tracker.store != nil {
+		// Closing the server doesn't wait for its handlers. What a handler changes
+		// after the storage was closed isn't saved. The next start then doesn't
+		// know that its event was sent, and progress can follow ended.
+		gtr.waitForHandlers(ctx)
+	}
 	return errors.Join(err, gtr.tracker.store.close(ctx))
+}
+
+// waitForHandlers waits until no webhook is being handled, or until
+// handlerTimeout has passed.
+func (gtr *githubTracesReceiver) waitForHandlers(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, handlerTimeout)
+	defer cancel()
+
+	idle := make(chan struct{})
+	go func() {
+		gtr.handling.Lock()
+		defer gtr.handling.Unlock()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+	case <-ctx.Done():
+		gtr.logger.Warn("shutting down while webhooks are still being handled", zap.Error(ctx.Err()))
+	}
 }
 
 // handleReq handles incoming request sent to the webhook endpoint. On success
 // returns a 200 response code.
 func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Request) {
+	gtr.handling.RLock()
+	defer gtr.handling.RUnlock()
+
 	ctx := req.Context()
 
 	for k, v := range gtr.cfg.WebHook.RequiredHeaders {

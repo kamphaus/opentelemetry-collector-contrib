@@ -4,7 +4,8 @@
 package githubreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver"
 
 // cicd_store.go saves the list of open runs in a storage extension, so that it
-// survives a restart.
+// survives a restart. It's written in the background, because webhooks must be
+// answered in time, however slow the storage is.
 
 import (
 	"context"
@@ -31,9 +32,12 @@ const (
 	storageIndexKey = "runs"
 	// savedRunVersion is the version of the format of savedRun.
 	savedRunVersion = 1
-)
 
-var errStoreClosed = errors.New("the storage is closed")
+	// storageTimeout limits each write, if the storage extension heeds it.
+	storageTimeout = 5 * time.Second
+	// storageCloseTimeout is enough for a running write and the last one.
+	storageCloseTimeout = 2 * storageTimeout
+)
 
 // savedRun is the stored form of a runEntry.
 type savedRun struct {
@@ -58,11 +62,21 @@ type eventStore struct {
 	client storage.Client
 	logger *zap.Logger
 
-	// mu is held during every access to the storage, so that the stored index
-	// always is the latest one, and nothing uses the client after it was closed.
-	mu     sync.Mutex
-	index  map[string]struct{}
-	closed bool
+	// index holds the keys of all stored runs. Like the client, it's only used by
+	// load, then by the writer, and at last by close.
+	index map[string]struct{}
+
+	// mu is never held during an access to the storage.
+	mu sync.Mutex
+	// pending holds the changes that aren't written yet: the latest value of a
+	// key, or nil if the key is to be deleted.
+	pending map[string][]byte
+	closed  bool
+
+	// changed tells the writer that something is pending.
+	changed chan struct{}
+	stop    chan struct{}
+	writer  sync.WaitGroup
 }
 
 // newEventStore opens the storage of the receiver in the given extension.
@@ -79,18 +93,24 @@ func newEventStore(ctx context.Context, host component.Host, storageID, receiver
 	if err != nil {
 		return nil, fmt.Errorf("failed to open storage extension %q: %w", storageID, err)
 	}
-	return &eventStore{client: client, logger: logger, index: map[string]struct{}{}}, nil
+	return &eventStore{
+		client:  client,
+		logger:  logger,
+		index:   map[string]struct{}{},
+		pending: map[string][]byte{},
+		changed: make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+	}, nil
 }
 
-// load returns all saved entries. An entry that can't be read is removed with a
-// warning. It only fails if the index can't be read.
+// load returns all saved entries. It must be called before start. An entry that
+// can't be decoded is deleted with a warning. One that the storage fails to
+// return is skipped, but stays there for the next start. Load only fails if the
+// index can't be read.
 func (s *eventStore) load(ctx context.Context) ([]*runEntry, error) {
 	if s == nil {
 		return nil, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	value, err := s.client.Get(ctx, storageIndexKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read the index of runs: %w", err)
@@ -104,108 +124,159 @@ func (s *eventStore) load(ctx context.Context) ([]*runEntry, error) {
 	}
 
 	entries := make([]*runEntry, 0, len(keys))
-	index := make(map[string]struct{}, len(keys))
-	var unreadable []*storage.Operation
 	for _, key := range keys {
-		entry, err := s.read(ctx, key)
+		s.index[key] = struct{}{}
+		value, err := s.client.Get(ctx, key)
 		if err != nil {
 			s.logger.Warn("skipping a saved workflow run that can't be read", zap.String("key", key), zap.Error(err))
-			unreadable = append(unreadable, storage.DeleteOperation(key))
+			continue
+		}
+		entry, err := decodeRun(key, value)
+		if err != nil {
+			s.logger.Warn("deleting a saved workflow run that can't be decoded", zap.String("key", key), zap.Error(err))
+			s.change(key, nil)
 			continue
 		}
 		entries = append(entries, entry)
-		index[key] = struct{}{}
-	}
-	s.index = index
-
-	if len(unreadable) > 0 {
-		if err := s.writeWithIndex(ctx, index, unreadable...); err != nil {
-			s.logger.Warn("failed to remove unreadable workflow runs from the storage", zap.Error(err))
-		}
 	}
 	return entries, nil
 }
 
-func (s *eventStore) read(ctx context.Context, key string) (*runEntry, error) {
-	value, err := s.client.Get(ctx, key)
-	if err != nil {
-		return nil, err
+// start starts to write changes, until close is called.
+func (s *eventStore) start() {
+	if s == nil {
+		return
 	}
-	if value == nil {
-		return nil, errors.New("not found")
-	}
-	entry, err := decodeRun(value)
-	if err != nil {
-		return nil, err
-	}
-	if storageKey(entry.Key) != key {
-		return nil, fmt.Errorf("it holds another run: %s", storageKey(entry.Key))
-	}
-	return entry, nil
+	s.writer.Go(func() {
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-s.changed:
+				if err := s.writePending(); err != nil {
+					s.logger.Error("failed to save open workflow runs, trying again with the next change", zap.Error(err))
+				}
+			}
+		}
+	})
 }
 
-// save saves an entry, which must be locked.
-func (s *eventStore) save(ctx context.Context, entry *runEntry) error {
+// save saves an entry, which must be locked. It doesn't wait for the storage.
+func (s *eventStore) save(entry *runEntry) {
 	if s == nil {
-		return nil
+		return
 	}
 	value, err := encodeRun(entry)
 	if err != nil {
-		return err
+		s.logger.Error("failed to encode an open workflow run", zap.String("key", storageKey(entry.Key)), zap.Error(err))
+		return
 	}
-	key := storageKey(entry.Key)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errStoreClosed
-	}
-	if _, ok := s.index[key]; ok {
-		return s.client.Set(ctx, key, value)
-	}
-	index := maps.Clone(s.index)
-	index[key] = struct{}{}
-	return s.writeWithIndex(ctx, index, storage.SetOperation(key, value))
+	s.change(storageKey(entry.Key), value)
 }
 
-// remove removes a run. The run's entry must be locked, so that this can't
-// remove what is saved for a new entry with the same key.
-func (s *eventStore) remove(ctx context.Context, key runKey) error {
+// remove removes a run. It doesn't wait for the storage. Of save and remove for
+// the same run, the last call counts.
+func (s *eventStore) remove(key runKey) {
 	if s == nil {
-		return nil
+		return
 	}
+	s.change(storageKey(key), nil)
+}
+
+// change makes a change pending. A nil value deletes the key.
+func (s *eventStore) change(key string, value []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return errStoreClosed
+		s.logger.Warn("a workflow run changed after the storage was closed, the change is not saved", zap.String("key", key))
+		return
 	}
-	index := maps.Clone(s.index)
-	delete(index, storageKey(key))
-	return s.writeWithIndex(ctx, index, storage.DeleteOperation(storageKey(key)))
+	s.pending[key] = value
+	select {
+	case s.changed <- struct{}{}:
+	default: // The writer already has to look.
+	}
 }
 
-// close closes the storage. Whoever saves or removes a run later gets an error.
+// close writes what is pending and closes the storage. If the storage takes too
+// long, close returns an error and leaves the rest to the background, because
+// the client must not be closed during a write.
 func (s *eventStore) close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	wasClosed := s.closed
+	s.closed = true
+	s.mu.Unlock()
+	if wasClosed {
 		return nil
 	}
-	s.closed = true
-	return s.client.Close(ctx)
+
+	close(s.stop)
+	closed := make(chan error, 1)
+	go func() {
+		s.writer.Wait()
+		if err := s.writePending(); err != nil {
+			s.logger.Error("failed to save open workflow runs, their last changes are lost", zap.Error(err))
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), storageTimeout)
+		defer cancel()
+		closed <- s.client.Close(closeCtx)
+	}()
+
+	ctx, cancel := context.WithTimeout(ctx, storageCloseTimeout)
+	defer cancel()
+	select {
+	case err := <-closed:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("the storage of open workflow runs is still busy, their last changes may be lost: %w", ctx.Err())
+	}
 }
 
-// writeWithIndex runs the operations and stores the new index in one batch. The
-// store must be locked.
-func (s *eventStore) writeWithIndex(ctx context.Context, index map[string]struct{}, ops ...*storage.Operation) error {
+// writePending writes all pending changes and the new index in one batch. If that
+// fails, they are pending again, unless there is a newer change of the same key.
+func (s *eventStore) writePending() error {
+	s.mu.Lock()
+	changes := s.pending
+	s.pending = map[string][]byte{}
+	s.mu.Unlock()
+	if len(changes) == 0 {
+		return nil
+	}
+
+	err := s.write(changes)
+	if err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		maps.Copy(changes, s.pending)
+		s.pending = changes
+	}
+	return err
+}
+
+func (s *eventStore) write(changes map[string][]byte) error {
+	index := maps.Clone(s.index)
+	ops := make([]*storage.Operation, 0, len(changes)+1)
+	for key, value := range changes {
+		if value == nil {
+			delete(index, key)
+			ops = append(ops, storage.DeleteOperation(key))
+		} else {
+			index[key] = struct{}{}
+			ops = append(ops, storage.SetOperation(key, value))
+		}
+	}
 	value, err := json.Marshal(slices.Sorted(maps.Keys(index)))
 	if err != nil {
 		return fmt.Errorf("failed to encode the index of runs: %w", err)
 	}
-	if err := s.client.Batch(ctx, append(ops, storage.SetOperation(storageIndexKey, value))...); err != nil {
+	ops = append(ops, storage.SetOperation(storageIndexKey, value))
+
+	ctx, cancel := context.WithTimeout(context.Background(), storageTimeout)
+	defer cancel()
+	if err := s.client.Batch(ctx, ops...); err != nil {
 		return err
 	}
 	s.index = index
@@ -245,13 +316,21 @@ func encodeRun(entry *runEntry) ([]byte, error) {
 	})
 }
 
-func decodeRun(value []byte) (*runEntry, error) {
+// decodeRun decodes the value that is stored under the key.
+func decodeRun(key string, value []byte) (*runEntry, error) {
+	if value == nil {
+		return nil, errors.New("not found")
+	}
 	var saved savedRun
 	if err := json.Unmarshal(value, &saved); err != nil {
 		return nil, err
 	}
 	if saved.Version != savedRunVersion {
 		return nil, fmt.Errorf("unknown version %d", saved.Version)
+	}
+	entryKey := runKey{RunID: saved.RunID, Attempt: saved.Attempt}
+	if storageKey(entryKey) != key {
+		return nil, fmt.Errorf("it holds another run: %s", storageKey(entryKey))
 	}
 	resource, err := (&xpdata.JSONUnmarshaler{}).UnmarshalValue(saved.Resource)
 	if err != nil {
@@ -268,7 +347,7 @@ func decodeRun(value []byte) (*runEntry, error) {
 	return &runEntry{
 		Owner:     saved.Owner,
 		Repo:      saved.Repo,
-		Key:       runKey{RunID: saved.RunID, Attempt: saved.Attempt},
+		Key:       entryKey,
 		Resource:  resource.Map().AsRaw(),
 		Added:     saved.Added,
 		Finished:  saved.Finished,

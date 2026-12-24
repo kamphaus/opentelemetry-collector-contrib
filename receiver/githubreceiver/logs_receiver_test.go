@@ -61,7 +61,8 @@ func postWebhook(t *testing.T, url, eventType string, event any) int {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Event", eventType)
 
-	resp, err := http.DefaultClient.Do(req)
+	client := http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	return resp.StatusCode
@@ -230,14 +231,18 @@ func TestSendLogs(t *testing.T) {
 
 // handleWebhook gives a webhook to the receiver without a server and returns the response.
 func handleWebhook(t *testing.T, gtr *githubTracesReceiver, eventType string, event any) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	gtr.handleReq(w, newWebhookRequest(t, eventType, event))
+	return w
+}
+
+func newWebhookRequest(t *testing.T, eventType string, event any) *http.Request {
 	payload, err := json.Marshal(event)
 	require.NoError(t, err)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/events", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GitHub-Event", eventType)
-	w := httptest.NewRecorder()
-	gtr.handleReq(w, req)
-	return w
+	return req
 }
 
 // newCICDEventsTestReceiver returns a receiver with CI/CD events enabled.
