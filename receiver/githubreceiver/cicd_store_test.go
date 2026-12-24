@@ -728,7 +728,7 @@ func TestShutdownDuringSlowWebhook(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	_ = gtr.Shutdown(ctx)
-	assert.Less(t, time.Since(start), handlerTimeout)
+	assert.Less(t, time.Since(start), shutdownTimeout)
 	assert.Equal(t, 1, observed.Len(), "it says that a webhook is still being handled")
 	release()
 	<-handled

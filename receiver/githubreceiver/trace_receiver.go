@@ -32,8 +32,9 @@ var (
 	errSendCICDEvent = errors.New("failed to send CI/CD event")
 )
 
-// handlerTimeout is how long Shutdown waits for webhooks that are being handled.
-const handlerTimeout = 5 * time.Second
+// shutdownTimeout is how long Shutdown waits for the poller to stop, and then for
+// webhooks that are being handled.
+const shutdownTimeout = 5 * time.Second
 
 const healthyResponse = `{"text": "GitHub receiver webhook is healthy"}`
 
@@ -54,6 +55,9 @@ type githubTracesReceiver struct {
 	// handling is read-locked while a webhook is handled. A WaitGroup doesn't
 	// work, as handlers can still start while Shutdown waits.
 	handling sync.RWMutex
+	// cancelPolling stops the poller. It's nil if there is none.
+	cancelPolling context.CancelFunc
+	pollingWG     sync.WaitGroup
 }
 
 func newTracesReceiver(
@@ -110,13 +114,58 @@ func (gtr *githubTracesReceiver) Start(ctx context.Context, host component.Host)
 		gtr.logger.Warn("webhook.cicd_events is enabled, but there is no logs pipeline for this receiver; no CI/CD events are sent")
 	}
 
+	// This comes first, as it leaves nothing to clean up if a later step fails.
+	apiClient, err := gtr.newAPIClient(ctx, host)
+	if err != nil {
+		return err
+	}
 	if err := gtr.openStorage(ctx, host); err != nil {
 		return err
 	}
 	if err := gtr.startServer(ctx, host); err != nil {
 		return errors.Join(err, gtr.tracker.store.close(ctx))
 	}
+	if apiClient != nil {
+		gtr.startPolling(apiClient)
+	}
 	return nil
+}
+
+// newAPIClient returns the client for GitHub's API that open runs are checked
+// with, or nil if they aren't checked.
+func (gtr *githubTracesReceiver) newAPIClient(ctx context.Context, host component.Host) (*github.Client, error) {
+	if !gtr.sendsCICDEvents() {
+		return nil, nil
+	}
+	cfg := &gtr.cfg.WebHook.CICDEvents.ClientConfig
+	if !cfg.Auth.HasValue() {
+		gtr.logger.Info("webhook.cicd_events.auth is not set, so GitHub's API isn't asked about open workflow runs; there are no heartbeats, and nothing makes up for lost webhooks")
+		return nil, nil
+	}
+
+	httpClient, err := cfg.ToClient(ctx, host.GetExtensions(), gtr.settings.TelemetrySettings)
+	if err != nil {
+		return nil, fmt.Errorf("webhook.cicd_events: failed to create the HTTP client: %w", err)
+	}
+	opts := []github.ClientOptionsFunc{github.WithHTTPClient(httpClient)}
+	if cfg.Endpoint != "" {
+		// The client needs the endpoint to be the root of the server.
+		opts = append(opts, github.WithEnterpriseURLs(cfg.Endpoint, cfg.Endpoint))
+	}
+	client, err := github.NewClient(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("webhook.cicd_events: failed to create the client for GitHub's API: %w", err)
+	}
+	return client, nil
+}
+
+// startPolling checks open runs with GitHub's API until cancelPolling is called.
+func (gtr *githubTracesReceiver) startPolling(client *github.Client) {
+	// The context of Start only covers the start.
+	ctx, cancel := context.WithCancel(context.Background())
+	gtr.cancelPolling = cancel
+	p := newPoller(client, gtr.tracker, gtr.cfg.WebHook.CICDEvents.PollInterval, gtr.tracker.now, gtr.logger)
+	gtr.pollingWG.Go(func() { p.run(ctx) })
 }
 
 // openStorage loads the open runs from the storage extension, if CI/CD events
@@ -175,31 +224,46 @@ func (gtr *githubTracesReceiver) Shutdown(ctx context.Context) error {
 		gtr.shutdownWG.Wait()
 	}
 
+	if gtr.cancelPolling != nil {
+		gtr.cancelPolling()
+		// The poller can wait for a webhook of the same run, so this is limited, too.
+		if waitErr := waitFor(ctx, gtr.pollingWG.Wait); waitErr != nil {
+			gtr.logger.Warn("shutting down while open workflow runs are still being checked", zap.Error(waitErr))
+		}
+	}
 	if gtr.tracker.store != nil {
 		// Closing the server doesn't wait for its handlers. What a handler changes
 		// after the storage was closed isn't saved. The next start then doesn't
 		// know that its event was sent, and progress can follow ended.
-		gtr.waitForHandlers(ctx)
+		if waitErr := waitFor(ctx, gtr.waitForHandlers); waitErr != nil {
+			gtr.logger.Warn("shutting down while webhooks are still being handled", zap.Error(waitErr))
+		}
 	}
 	return errors.Join(err, gtr.tracker.store.close(ctx))
 }
 
-// waitForHandlers waits until no webhook is being handled, or until
-// handlerTimeout has passed.
-func (gtr *githubTracesReceiver) waitForHandlers(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, handlerTimeout)
+// waitForHandlers waits until no webhook is being handled.
+func (gtr *githubTracesReceiver) waitForHandlers() {
+	gtr.handling.Lock()
+	gtr.handling.Unlock() //nolint:gocritic,staticcheck // only the wait matters
+}
+
+// waitFor calls wait. If that takes longer than shutdownTimeout, or if the context
+// ends, waitFor returns an error and leaves wait running.
+func waitFor(ctx context.Context, wait func()) error {
+	ctx, cancel := context.WithTimeout(ctx, shutdownTimeout)
 	defer cancel()
 
-	idle := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		gtr.handling.Lock()
-		defer gtr.handling.Unlock()
-		close(idle)
+		wait()
+		close(done)
 	}()
 	select {
-	case <-idle:
+	case <-done:
+		return nil
 	case <-ctx.Done():
-		gtr.logger.Warn("shutting down while webhooks are still being handled", zap.Error(ctx.Err()))
+		return ctx.Err()
 	}
 }
 

@@ -35,6 +35,11 @@ const (
 	// jobStateQueued and jobStateInProgress are the values of spanState.State of a job.
 	jobStateQueued     = "queued"
 	jobStateInProgress = "in_progress"
+
+	// checksToConfirm is how many checks in a row must say that a run or job is
+	// completed, or not list a job, before that counts. Until then, the webhook
+	// may still be on its way.
+	checksToConfirm = 2
 )
 
 var errMissingJobID = errors.New("workflow_job.id is missing")
@@ -64,7 +69,7 @@ type spanState struct {
 	DoneSeen    int `json:"done_seen,omitempty"`
 	MissingSeen int `json:"missing_seen,omitempty"`
 	// Rev changes with every webhook, so that a check can tell that its answer
-	// may be older.
+	// may be older. It's 0 for a job that only a check found.
 	Rev uint64 `json:"rev,omitempty"`
 }
 
@@ -149,7 +154,7 @@ func (t *tracker) handleRun(ctx context.Context, res pcommon.Resource, e *github
 	entry := t.lockEntry(runKey{RunID: run.GetID(), Attempt: run.GetRunAttempt()}, e.GetRepo(), res)
 	defer t.releaseEntry(entry)
 
-	entry.Run.Rev++
+	t.noteWebhook(entry, &entry.Run)
 	phase, ok := webhookPhase(&entry.Run, run.GetStatus())
 	if !ok {
 		t.logger.Debug("no CI/CD event for this workflow run webhook",
@@ -185,7 +190,7 @@ func (t *tracker) handleJob(ctx context.Context, res pcommon.Resource, e *github
 		entry.updateFinished(t.now())
 	}
 
-	state.Rev++
+	t.noteWebhook(entry, state)
 	phase, ok := webhookPhase(state, job.GetStatus())
 	if !ok {
 		t.logger.Debug("no CI/CD event for this workflow job webhook",
@@ -199,6 +204,18 @@ func (t *tracker) handleJob(ctx context.Context, res pcommon.Resource, e *github
 		return err
 	}
 	return t.sendEvent(ctx, entry, state, phase, jobState(job), lr)
+}
+
+// noteWebhook records that a webhook came for a run or job of the entry, which
+// must be locked. What checks counted before no longer matters.
+func (t *tracker) noteWebhook(entry *runEntry, s *spanState) {
+	s.Rev++
+	if !s.Dropped && s.DoneSeen == 0 && s.MissingSeen == 0 {
+		return
+	}
+	s.Dropped, s.DoneSeen, s.MissingSeen = false, 0, 0
+	entry.unsaved = true
+	entry.updateFinished(t.now())
 }
 
 // webhookPhase returns the event that a webhook with the status leads to, or
@@ -217,6 +234,159 @@ func webhookPhase(s *spanState, status string) (eventPhase, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// runCheck is an unfinished run that GitHub's API is asked about, as it was
+// before the calls.
+type runCheck struct {
+	Owner, Repo string
+	Key         runKey
+	// RunRev and JobRevs hold the Rev of the run and of each known job.
+	RunRev  uint64
+	JobRevs map[int64]uint64
+}
+
+// unfinished returns the runs that GitHub's API is to be asked about. A run whose
+// event is just being sent is left out.
+func (t *tracker) unfinished() []runCheck {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.removeOld(t.now())
+	var checks []runCheck
+	for key, entry := range t.entries {
+		if !entry.mu.TryLock() {
+			continue
+		}
+		if entry.Finished.IsZero() && !entry.NoPolling {
+			c := runCheck{
+				Owner:   entry.Owner,
+				Repo:    entry.Repo,
+				Key:     key,
+				RunRev:  entry.Run.Rev,
+				JobRevs: make(map[int64]uint64, len(entry.Jobs)),
+			}
+			for id, job := range entry.Jobs {
+				c.JobRevs[id] = job.Rev
+			}
+			checks = append(checks, c)
+		}
+		entry.mu.Unlock()
+	}
+	return checks
+}
+
+// applyCheck sends the events that an answer of GitHub's API leads to. The jobs
+// must be all that GitHub lists for the run attempt. If a webhook came for the run
+// or a job since the check was created, the answer may be older, so nothing
+// changes for that one. A refused event doesn't stop the others.
+func (t *tracker) applyCheck(ctx context.Context, c runCheck, run *github.WorkflowRun, jobs []*github.WorkflowJob) error {
+	entry := t.lockKnownEntry(c.Key)
+	if entry == nil {
+		return nil
+	}
+	defer t.releaseEntry(entry)
+
+	var phase eventPhase
+	send := false
+	if entry.Run.Rev == c.RunRev {
+		phase, send = checkPhase(&entry.Run, run.GetStatus(), runState(run))
+	}
+	sendRun := func() error {
+		lr, err := newRunEvent(phase, run, "", t.now())
+		if err != nil {
+			return err
+		}
+		return t.sendEvent(ctx, entry, &entry.Run, phase, runState(run), lr)
+	}
+
+	// The run starts before its jobs, and ends after them.
+	var errs []error
+	if send && phase != phaseEnded {
+		errs = append(errs, sendRun())
+	}
+	listed := make(map[int64]struct{}, len(jobs))
+	for _, job := range jobs {
+		id := job.GetID()
+		if id == 0 || int(job.GetRunAttempt()) != c.Key.Attempt {
+			continue
+		}
+		// A job can be on two pages, if the list grew in between.
+		if _, ok := listed[id]; ok {
+			continue
+		}
+		listed[id] = struct{}{}
+		errs = append(errs, t.applyJob(ctx, entry, c, job))
+	}
+	entry.countMissing(c, listed, isCompleted(run.GetStatus()))
+	if send && phase == phaseEnded {
+		errs = append(errs, sendRun())
+	}
+
+	// The events of this check don't make the next heartbeat unnecessary.
+	entry.Run.SentSinceCheck = false
+	for _, job := range entry.Jobs {
+		job.SentSinceCheck = false
+	}
+	entry.updateFinished(t.now())
+	// Nearly every check changes a counter or SentSinceCheck.
+	entry.unsaved = true
+	return errors.Join(errs...)
+}
+
+// applyJob does the part of applyCheck for a job that GitHub lists. The entry must
+// be locked.
+func (t *tracker) applyJob(ctx context.Context, entry *runEntry, c runCheck, job *github.WorkflowJob) error {
+	id := job.GetID()
+	rev, inCheck := c.JobRevs[id]
+	state, known := entry.Jobs[id]
+	switch {
+	case !known && isCompleted(job.GetStatus()):
+		// After a restart, it may have been reported before.
+		return nil
+	case !known:
+		state = &spanState{}
+		entry.Jobs[id] = state
+	case !inCheck || state.Rev != rev:
+		return nil
+	}
+
+	state.MissingSeen = 0
+	state.Dropped = false
+	phase, ok := checkPhase(state, job.GetStatus(), jobState(job))
+	if !ok {
+		return nil
+	}
+	lr, err := newJobEvent(phase, job, c.Owner+"/"+c.Repo, "", t.now())
+	if err != nil {
+		return err
+	}
+	return t.sendEvent(ctx, entry, state, phase, jobState(job), lr)
+}
+
+// checkPhase returns the event that an answer of GitHub's API leads to, or false
+// if there is none. State is what the run or job would report if it's open.
+func checkPhase(s *spanState, status, state string) (eventPhase, bool) {
+	if s.Ended {
+		return 0, false
+	}
+	if isCompleted(status) {
+		s.DoneSeen++
+		return phaseEnded, s.DoneSeen >= checksToConfirm
+	}
+	s.DoneSeen = 0
+	switch {
+	case !s.Started:
+		return phaseStarted, true
+	case s.State != state:
+		return phaseProgress, true
+	default:
+		return phaseHeartbeat, !s.SentSinceCheck
+	}
+}
+
+func isCompleted(status string) bool {
+	return strings.EqualFold(status, statusCompleted)
 }
 
 // jobState returns the state of a job that isn't completed.
@@ -271,6 +441,35 @@ func (t *tracker) lockEntry(key runKey, repo *github.Repository, res pcommon.Res
 	}
 }
 
+// lockKnownEntry returns the locked entry of a run, or nil if the run isn't on the
+// list.
+func (t *tracker) lockKnownEntry(key runKey) *runEntry {
+	t.mu.Lock()
+	entry, ok := t.entries[key]
+	t.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	entry.mu.Lock()
+	if entry.removed {
+		entry.mu.Unlock()
+		return nil
+	}
+	return entry
+}
+
+// stopPolling makes sure that GitHub's API is no longer asked about a run. Its
+// webhooks still count.
+func (t *tracker) stopPolling(key runKey) {
+	entry := t.lockKnownEntry(key)
+	if entry == nil {
+		return
+	}
+	entry.NoPolling = true
+	entry.unsaved = true
+	t.releaseEntry(entry)
+}
+
 // releaseEntry unlocks an entry, and saves it first if it changed.
 func (t *tracker) releaseEntry(entry *runEntry) {
 	if entry.unsaved {
@@ -322,6 +521,24 @@ func (t *tracker) removeOld(now time.Time) {
 func (e *runEntry) isOld(now time.Time) bool {
 	return now.Sub(e.Added) >= maxRunAge ||
 		!e.Finished.IsZero() && now.Sub(e.Finished) >= finishedRetention
+}
+
+// countMissing counts the known jobs that a check didn't list, and drops those
+// that were missing often enough. While the run is open, that says nothing.
+func (e *runEntry) countMissing(c runCheck, listed map[int64]struct{}, runCompleted bool) {
+	for id, job := range e.Jobs {
+		rev, inCheck := c.JobRevs[id]
+		_, isListed := listed[id]
+		if isListed || !inCheck || job.Rev != rev || job.Ended || job.Dropped {
+			continue
+		}
+		if !runCompleted {
+			job.MissingSeen = 0
+			continue
+		}
+		job.MissingSeen++
+		job.Dropped = job.MissingSeen >= checksToConfirm
+	}
 }
 
 // updateFinished must be called after every change of what isFinished looks at.
