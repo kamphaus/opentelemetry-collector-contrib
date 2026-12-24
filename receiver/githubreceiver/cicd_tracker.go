@@ -42,7 +42,10 @@ const (
 	checksToConfirm = 2
 )
 
-var errMissingJobID = errors.New("workflow_job.id is missing")
+var (
+	errMissingJobID      = errors.New("workflow_job.id is missing")
+	errMissingRepository = errors.New("repository is missing")
+)
 
 // runKey identifies an attempt of a workflow run.
 type runKey struct {

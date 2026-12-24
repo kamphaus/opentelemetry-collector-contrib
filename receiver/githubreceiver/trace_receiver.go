@@ -304,6 +304,9 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		status = run.GetStatus()
 		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowRun(e, p) }
 		sendEvent = func() error {
+			if e.GetRepo() == nil {
+				return errMissingRepository
+			}
 			return gtr.tracker.handleRun(ctx, gtr.runResource(e.GetRepo(), runFields{
 				ID:           run.GetID(),
 				WorkflowName: run.GetName(),
@@ -316,6 +319,9 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		status = job.GetStatus()
 		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowJob(e, p) }
 		sendEvent = func() error {
+			if e.GetRepo() == nil {
+				return errMissingRepository
+			}
 			return gtr.tracker.handleJob(ctx, gtr.runResource(e.GetRepo(), runFields{
 				ID:           job.GetRunID(),
 				WorkflowName: job.GetWorkflowName(),

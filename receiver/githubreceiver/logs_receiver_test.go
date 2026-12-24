@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,6 +213,38 @@ func TestUnconvertibleWebhook(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	assert.Zero(t, sink.SpanCount())
+}
+
+// GitHub always sends the repository, so only a hand-made request lacks it.
+func TestWebhookWithoutRepository(t *testing.T) {
+	for _, eventType := range []string{"workflow_run", "workflow_job"} {
+		t.Run(eventType, func(t *testing.T) {
+			traces := new(consumertest.TracesSink)
+			logs := new(consumertest.LogsSink)
+			gtr := newCICDEventsTestReceiver(t, traces, logs)
+
+			var serverLog bytes.Buffer
+			server := httptest.NewUnstartedServer(http.HandlerFunc(gtr.handleReq))
+			server.Config.ErrorLog = log.New(&serverLog, "", 0)
+			server.Start()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader("{}"))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-GitHub-Event", eventType)
+			resp, err := server.Client().Do(req)
+
+			// Close waits for the handler, so that the server log is complete.
+			server.Close()
+			assert.NotContains(t, serverLog.String(), "panic")
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			assert.Zero(t, logs.LogRecordCount())
+			assert.Zero(t, traces.SpanCount())
+			assert.Empty(t, gtr.tracker.entries)
+		})
+	}
 }
 
 func TestSendLogs(t *testing.T) {
