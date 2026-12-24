@@ -10,7 +10,7 @@ OTLP/JSON logs. Each run is a new trace.
 
   deploy-prod  0 s to 130 s, the pipeline run
     build      0 s to 40 s
-    scan       starts at 10 s and is never heard of again
+    scan       starts at 10 s, sends a heartbeat at 20 s and is never heard of again
     test       20 s to 110 s, changes an attribute at 60 s
     lint       30 s to 50 s, fails, which doesn't fail the run
 """
@@ -40,7 +40,7 @@ Step = collections.namedtuple("Step", "at span phase attributes note error", def
 STEPS = [
     Step(0, "deploy-prod", "started", {}, ""),
     Step(0, "build", "started", {}, ""),
-    Step(10, "scan", "started", {}, "goes silent from here on"),
+    Step(10, "scan", "started", {}, ""),
     Step(20, "test", "started", {"test.suite.name": "unit"}, "test.suite.name=unit"),
     Step(30, "lint", "started", {}, ""),
     Step(40, "build", "ended", {"cicd.pipeline.task.run.result": "success"}, "OK"),
@@ -50,8 +50,9 @@ STEPS = [
     Step(110, "test", "ended", {"cicd.pipeline.task.run.result": "success"}, "OK"),
     Step(130, "deploy-prod", "ended", {"cicd.pipeline.result": "success"}, "OK"),
 ]
+# The span that goes silent, and when it sends its last heartbeat.
 SILENT = "scan"
-SILENT_SINCE_S = 10
+SILENT_SINCE_S = 20
 DURATION_S = STEPS[-1].at
 
 
@@ -150,7 +151,7 @@ class Story:
         for step in steps:
             events.append(self.spans[step.span].event(step.phase, step.attributes, step.error))
             lines.append(f"{step.span:<12} {step.phase:<9} {step.note}".rstrip())
-            if step.phase == "started" and step.span != SILENT:
+            if step.phase == "started":
                 self.sending.append(step.span)
             elif step.phase == "ended":
                 self.sending.remove(step.span)
@@ -159,6 +160,9 @@ class Story:
         events += [self.spans[name].event("progress") for name in quiet]
         if quiet:
             lines.append(f"heartbeat    {', '.join(quiet)}")
+        if second == SILENT_SINCE_S:
+            self.sending.remove(SILENT)
+            lines.append(f"({SILENT} goes silent from here on)")
         if second == SILENT_SINCE_S + ABANDONED_S:
             lines.append(f"({SILENT} was silent for {ABANDONED_S} s: the connector now declares it abandoned)")
 

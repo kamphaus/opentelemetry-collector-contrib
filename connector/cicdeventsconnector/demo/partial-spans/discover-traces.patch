@@ -492,17 +492,17 @@ index dca4cf7e..3fa878b7 100644
                : 'exploreTimelineRuler__label--center';
  
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
-index 5b1a6522..72bf5c55 100644
+index 5b1a6522..a454f2d0 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.scss
-@@ -30,6 +30,28 @@
+@@ -30,6 +30,33 @@
      outline: 2px solid $euiColorDanger;
      outline-offset: 0;
    }
 +
-+  // In-progress span: striped where it isn't known whether the span still runs. The part up to
-+  // the last-seen time is drawn over the stripes.
-+  &--inProgress {
++  // In-progress or abandoned span: striped where it isn't known whether the span still ran. The
++  // part up to the last-seen time is drawn over the stripes.
++  &--striped {
 +    background-image:
 +      repeating-linear-gradient(
 +        -45deg,
@@ -514,17 +514,22 @@ index 5b1a6522..72bf5c55 100644
 +    overflow: hidden;
 +  }
 +
-+  // Abandoned span: in the error color, which overrides the inline service color. The dashed
-+  // outline is inside the bar, because the cell cuts off what is above and below it.
-+  &--abandoned {
++  // Abandoned span: in the error color, which overrides the inline service color. Without a
++  // last-seen time there are no stripes, and a dashed outline sets the bar apart instead. It is
++  // inside the bar, because the cell cuts off what is above and below it.
++  &--abandoned,
++  &--abandoned .exploreTimelineWaterfallBar__solid {
 +    background-color: $euiColorDanger !important;
++  }
++
++  &--abandoned:not(.exploreTimelineWaterfallBar__bar--striped) {
 +    outline: 2px dashed $euiColorEmptyShade;
 +    outline-offset: -4px;
 +  }
  }
  
  // Inline duration label at the trailing edge of each bar. Muted + tabular so the
-@@ -39,3 +61,25 @@
+@@ -39,3 +66,25 @@
    font-variant-numeric: tabular-nums;
    white-space: nowrap;
  }
@@ -551,7 +556,7 @@ index 5b1a6522..72bf5c55 100644
 +  }
 +}
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
-index 67885e2a..c76f8ea6 100644
+index 67885e2a..5f6fff4e 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.test.tsx
 @@ -41,6 +41,8 @@ describe('TimelineWaterfallBar', () => {
@@ -572,7 +577,7 @@ index 67885e2a..c76f8ea6 100644
      });
  
      const { getByTestId } = render(
-@@ -156,4 +160,165 @@ describe('TimelineWaterfallBar', () => {
+@@ -156,4 +160,207 @@ describe('TimelineWaterfallBar', () => {
        { timeout: 2000 }
      );
    });
@@ -599,6 +604,14 @@ index 67885e2a..c76f8ea6 100644
 +      attributes: { error: { type: 'abandoned' } },
 +    };
 +
++    const abandonedSpanWithLastSeen: Span = {
++      ...abandonedSpan,
++      attributes: {
++        error: { type: 'abandoned' },
++        cicd: { span: { last_seen: at(35) * 1_000_000 } },
++      },
++    };
++
 +    const renderBar = (span: Span) =>
 +      render(<TimelineWaterfallBar span={span} traceTimeRange={traceTimeRange} />);
 +    const showTooltip = async () => {
@@ -623,7 +636,7 @@ index 67885e2a..c76f8ea6 100644
 +      renderBar(inProgressSpan);
 +
 +      expect(screen.getByTestId('timeline-bar')).toHaveClass(
-+        'exploreTimelineWaterfallBar__bar--inProgress'
++        'exploreTimelineWaterfallBar__bar--striped'
 +      );
 +      expect(screen.getByTestId('timeline-bar-solid')).toHaveStyle({
 +        width: '96.25%', // 77 s of 80 s
@@ -638,7 +651,7 @@ index 67885e2a..c76f8ea6 100644
 +      renderBar({ ...inProgressSpan, attributes: {} });
 +
 +      expect(screen.getByTestId('timeline-bar')).toHaveClass(
-+        'exploreTimelineWaterfallBar__bar--inProgress'
++        'exploreTimelineWaterfallBar__bar--striped'
 +      );
 +      expect(screen.getByTestId('timeline-bar-solid')).toHaveStyle({ width: '0%' });
 +      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('In progress');
@@ -673,8 +686,41 @@ index 67885e2a..c76f8ea6 100644
 +      const bar = screen.getByTestId('timeline-bar');
 +      expect(bar).toHaveClass('exploreTimelineWaterfallBar__bar--abandoned');
 +      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--error');
-+      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--inProgress');
++      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--striped');
 +      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('Abandoned');
++    });
++
++    it('draws an abandoned span solid up to the time it was last seen', () => {
++      renderBar(abandonedSpanWithLastSeen);
++
++      expect(screen.getByTestId('timeline-bar')).toHaveClass(
++        'exploreTimelineWaterfallBar__bar--striped'
++      );
++      expect(screen.getByTestId('timeline-bar-solid')).toHaveStyle({ width: '25%' }); // 15 s of 60 s
++      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('Abandoned');
++    });
++
++    it('draws no stripes on an abandoned span without a last-seen time', () => {
++      renderBar(abandonedSpan);
++
++      expect(screen.getByTestId('timeline-bar')).not.toHaveClass(
++        'exploreTimelineWaterfallBar__bar--striped'
++      );
++      expect(screen.queryByTestId('timeline-bar-solid')).not.toBeInTheDocument();
++    });
++
++    it('shows when an abandoned span was last seen', async () => {
++      renderBar(abandonedSpanWithLastSeen);
++      const tooltip = await showTooltip();
++
++      expect(Array.from(tooltip.children, (line) => line.textContent)).toEqual([
++        'Abandoned',
++        'no ended event within 1m0s',
++        'Duration: 60000 ms',
++        'Start: 20000 ms',
++        'Last seen: 35000 ms',
++        'End: 80000 ms',
++      ]);
 +    });
 +
 +    it('shows the duration and the status message of an abandoned span', async () => {
@@ -725,6 +771,7 @@ index 67885e2a..c76f8ea6 100644
 +      const bar = screen.getByTestId('timeline-bar');
 +      expect(bar).toHaveClass('exploreTimelineWaterfallBar__bar--error');
 +      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--abandoned');
++      expect(bar).not.toHaveClass('exploreTimelineWaterfallBar__bar--striped');
 +      expect(bar).toHaveStyle({ backgroundColor: '#ff0000' });
 +      expect(screen.queryByTestId('timeline-bar-solid')).not.toBeInTheDocument();
 +      expect(screen.getByTestId('timeline-bar-duration').textContent).toBe('60.00s');
@@ -739,7 +786,7 @@ index 67885e2a..c76f8ea6 100644
 +  });
  });
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
-index e9267617..a76c7459 100644
+index e9267617..3341d3b2 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar.tsx
 @@ -5,9 +5,19 @@
@@ -774,13 +821,26 @@ index e9267617..a76c7459 100644
    const {
      timelineBarOffsetPercent,
      timelineBarWidthPercent,
-@@ -52,10 +65,52 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+@@ -52,10 +65,65 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
      relativeStart,
      relativeEnd,
      isOutsideWindow,
 +    solidPercent,
    } = useTimelineBarRange(span, traceTimeRange, paddingPercent, visibleRange);
  
++  const lastSeenMs = isInProgress || isAbandoned ? getLastSeenMs(span) : undefined;
++  // An abandoned span without a last-seen time is drawn solid: it isn't known what to stripe.
++  const isStriped = isInProgress || lastSeenMs !== undefined;
++  const lastSeenLines =
++    lastSeenMs === undefined
++      ? []
++      : [
++          i18n.translate('explore.spanLifecycle.lastSeenTooltip', {
++            defaultMessage: 'Last seen: {timeMs} ms',
++            values: { timeMs: `${round(lastSeenMs - traceTimeRange.startTimeMs, 3)}` },
++          }),
++        ];
++
 +  let label = formatBarDuration(durationMs);
 +  let tooltipLines = [
 +    `Duration: ${durationMs} ms`,
@@ -788,7 +848,6 @@ index e9267617..a76c7459 100644
 +    `End: ${relativeEnd} ms`,
 +  ];
 +  if (isInProgress) {
-+    const lastSeenMs = getLastSeenMs(span);
 +    label =
 +      lastSeenMs === undefined
 +        ? inProgressLabel
@@ -799,14 +858,7 @@ index e9267617..a76c7459 100644
 +    tooltipLines = [
 +      inProgressLabel,
 +      `Start: ${relativeStart} ms`,
-+      ...(lastSeenMs === undefined
-+        ? []
-+        : [
-+            i18n.translate('explore.spanLifecycle.lastSeenTooltip', {
-+              defaultMessage: 'Last seen: {timeMs} ms',
-+              values: { timeMs: `${round(lastSeenMs - traceTimeRange.startTimeMs, 3)}` },
-+            }),
-+          ]),
++      ...lastSeenLines,
 +      i18n.translate('explore.spanLifecycle.elapsedTooltip', {
 +        defaultMessage: 'Elapsed: {timeMs} ms',
 +        values: { timeMs: `${durationMs}` },
@@ -815,7 +867,15 @@ index e9267617..a76c7459 100644
 +  } else if (isAbandoned) {
 +    const message = getAbandonedMessage(span);
 +    label = abandonedLabel;
-+    tooltipLines = [abandonedLabel, ...(message ? [message] : []), ...tooltipLines];
++    const [durationLine, startLine, endLine] = tooltipLines;
++    tooltipLines = [
++      abandonedLabel,
++      ...(message ? [message] : []),
++      durationLine,
++      startLine,
++      ...lastSeenLines,
++      endLine,
++    ];
 +  }
 +
    return (
@@ -828,16 +888,16 @@ index e9267617..a76c7459 100644
        <EuiFlexItem
          grow={false}
          style={{ width: `${paddingPercent + timelineBarOffsetPercent}%` }}
-@@ -67,6 +122,8 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+@@ -67,6 +135,8 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
            'exploreTimelineWaterfallBar__bar--selected': isSelected,
            'exploreTimelineWaterfallBar__bar--outside': isOutsideWindow,
            'exploreTimelineWaterfallBar__bar--error': isError,
-+          'exploreTimelineWaterfallBar__bar--inProgress': isInProgress,
++          'exploreTimelineWaterfallBar__bar--striped': isStriped,
 +          'exploreTimelineWaterfallBar__bar--abandoned': isAbandoned,
          })}
          style={{
            width: `${Math.min(
-@@ -85,34 +142,43 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
+@@ -85,34 +155,44 @@ export const TimelineWaterfallBar: React.FC<TimelineWaterfallBarProps> = ({
                gutterSize="none"
                data-testid="timeline-tooltip-content"
              >
@@ -863,8 +923,9 @@ index e9267617..a76c7459 100644
              data-test-subj="timeline-bar-tooltip-anchor"
 -          />
 +          >
-+            {isInProgress && (
++            {isStriped && (
 +              <div
++                className="exploreTimelineWaterfallBar__solid"
 +                style={{
 +                  height: '100%',
 +                  width: `${solidPercent}%`,
@@ -894,7 +955,7 @@ index e9267617..a76c7459 100644
        </EuiFlexItem>
      </EuiFlexGroup>
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
-index 79fa631a..a827ecf8 100644
+index 79fa631a..62ce3e04 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_detail_tables/timeline_waterfall_bar/timeline_waterfall_bar_hooks.test.ts
 @@ -5,7 +5,10 @@
@@ -941,12 +1002,12 @@ index 79fa631a..a827ecf8 100644
        });
      });
  
-@@ -209,5 +216,64 @@ describe('timeline_waterfall_bar_hooks', () => {
+@@ -209,5 +216,78 @@ describe('timeline_waterfall_bar_hooks', () => {
  
        expect(result.current.isOutsideWindow).toBe(true);
      });
 +
-+    describe('solidPercent of an in-progress span', () => {
++    describe('solidPercent', () => {
 +      const at = (seconds: number) => Date.parse('2026-12-23T10:00:00Z') + seconds * 1000;
 +      const rangeOf = (startSeconds: number, endSeconds: number) => ({
 +        startTimeMs: at(startSeconds),
@@ -998,6 +1059,20 @@ index 79fa631a..a827ecf8 100644
 +      it('fills or leaves out the visible part when the last-seen time is outside of it', () => {
 +        expect(solidPercent(inProgressSpan(80), rangeOf(30, 60))).toBe(100);
 +        expect(solidPercent(inProgressSpan(40), rangeOf(60, 100))).toBe(0);
++      });
++
++      it('ends at the time an abandoned span was last seen', () => {
++        const abandoned: Span = {
++          spanId: 'span-1',
++          children: [],
++          startTime: '2026-12-23 10:00:20',
++          endTime: '2026-12-23 10:01:40',
++          attributes: {
++            error: { type: 'abandoned' },
++            cicd: { span: { last_seen: at(40) * 1_000_000 } },
++          },
++        };
++        expect(solidPercent(abandoned)).toBeCloseTo(25); // 20 s of 80 s
 +      });
 +
 +      it('is 100 for a span that has just started', () => {
@@ -1143,7 +1218,7 @@ index e75421b3..9bf86a40 100644
        const spanValue = field.includes('.')
          ? field.split('.').reduce((obj, key) => obj?.[key], span)
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
-index 13734210..7a329fdc 100644
+index 13734210..0115ba46 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.test.tsx
 @@ -4,6 +4,7 @@
@@ -1190,7 +1265,7 @@ index 13734210..7a329fdc 100644
    });
  
    describe('when no span is selected', () => {
-@@ -245,6 +230,100 @@ describe('SpanOverviewTab', () => {
+@@ -245,6 +230,116 @@ describe('SpanOverviewTab', () => {
      });
    });
  
@@ -1275,6 +1350,22 @@ index 13734210..7a329fdc 100644
 +      expect(mockOnSwitchToErrorsTab).toHaveBeenCalledTimes(1);
 +    });
 +
++    it('shows when the span was last seen, if that is known', () => {
++      const lastSeen = Date.parse('2026-12-23T10:00:35.250Z') * 1_000_000;
++      render(
++        <SpanOverviewTab
++          selectedSpan={{
++            ...abandonedSpan,
++            attributes: { error: { type: 'abandoned' }, cicd: { span: { last_seen: lastSeen } } },
++          }}
++        />
++      );
++
++      const field = screen.getByText('Last seen').closest('div')!.parentElement!;
++      expect(field).toHaveTextContent(/^Last seenDec 23 @ 10:00:35.250$/);
++      expect(screen.getByText('60000000000 ns')).toBeInTheDocument();
++    });
++
 +    it('shows an ordinary error with its status only', () => {
 +      render(
 +        <SpanOverviewTab
@@ -1292,7 +1383,7 @@ index 13734210..7a329fdc 100644
      it('renders HTTP section when HTTP attributes are present', () => {
        const span = {
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
-index 9a06ca70..869dd40f 100644
+index 9a06ca70..bf909cf1 100644
 --- a/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/traces/span_tabs/span_overview_tab.tsx
 @@ -20,6 +20,15 @@ import { i18n } from '@osd/i18n';
@@ -1311,41 +1402,39 @@ index 9a06ca70..869dd40f 100644
  import { isSpanError, resolveServiceNameFromSpan } from '../ppl_resolve_helpers';
  import './span_tabs.scss';
  import { getStatusCodeColor } from '../../../../../../../components/data_table/table_cell/trace_utils/trace_utils';
-@@ -76,6 +85,33 @@ const OverviewField: React.FC<OverviewFieldProps> = ({
+@@ -76,6 +85,31 @@ const OverviewField: React.FC<OverviewFieldProps> = ({
    </div>
  );
  
 +const formatTime = (time: moment.MomentInput): string =>
 +  `${moment(time).format('MMM D')} @ ${moment(time).format('HH:mm:ss.SSS')}`;
 +
-+/** The fields of an in-progress span that take the place of its duration. */
-+const getProgress = (span: any) => {
-+  const { startTimeMs, durationMs } = calculateSpanTimeRange(span);
-+  const lastSeenMs = getLastSeenMs(span);
++/** What an in-progress span shows instead of its duration. */
++const getElapsed = (span: any): string =>
++  span.loadedAtMs === undefined
++    ? inProgressLabel
++    : i18n.translate('explore.spanLifecycle.elapsedSoFar', {
++        defaultMessage: '{elapsed} so far',
++        values: { elapsed: formatAgo(calculateSpanTimeRange(span).durationMs) },
++      });
 +
-+  return {
-+    elapsed:
-+      span.loadedAtMs === undefined
-+        ? inProgressLabel
-+        : i18n.translate('explore.spanLifecycle.elapsedSoFar', {
-+            defaultMessage: '{elapsed} so far',
-+            values: { elapsed: formatAgo(durationMs) },
-+          }),
-+    // Counted from the start time as it is displayed: a start time without a time zone is UTC, but
-+    // is shown unconverted. Off by an hour if the clocks change between start and last seen.
-+    lastSeen:
-+      lastSeenMs === undefined
-+        ? undefined
-+        : formatTime(
-+            moment(span.startTime).add(Math.round(lastSeenMs) - Math.floor(startTimeMs), 'ms')
-+          ),
-+  };
++/** When an in-progress or abandoned span was last seen, if that is known. */
++const getLastSeen = (span: any): string | undefined => {
++  const lastSeenMs = getLastSeenMs(span);
++  if (lastSeenMs === undefined) return undefined;
++
++  // Counted from the start time as it is displayed: a start time without a time zone is UTC, but
++  // is shown unconverted. Off by an hour if the clocks change between start and last seen.
++  const { startTimeMs } = calculateSpanTimeRange(span);
++  return formatTime(
++    moment(span.startTime).add(Math.round(lastSeenMs) - Math.floor(startTimeMs), 'ms')
++  );
 +};
 +
  export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
    selectedSpan,
    onSwitchToErrorsTab,
-@@ -91,6 +127,7 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+@@ -91,6 +125,7 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
      const duration = extractSpanDuration(selectedSpan);
      const startTime = selectedSpan.startTime;
      const hasError = isSpanError(selectedSpan);
@@ -1353,17 +1442,18 @@ index 9a06ca70..869dd40f 100644
  
      // Extract HTTP-specific attributes
      const httpMethod =
-@@ -105,6 +142,9 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+@@ -105,6 +140,10 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
        duration,
        startTime,
        hasError,
 +      lifecycle,
-+      progress: lifecycle === 'in_progress' ? getProgress(selectedSpan) : undefined,
++      elapsed: lifecycle === 'in_progress' ? getElapsed(selectedSpan) : undefined,
++      lastSeen: lifecycle === 'finished' ? undefined : getLastSeen(selectedSpan),
 +      abandonedMessage: getAbandonedMessage(selectedSpan),
        httpMethod,
        httpUrl,
        httpStatusCode,
-@@ -121,8 +161,35 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
+@@ -121,8 +160,36 @@ export const SpanOverviewTab: React.FC<SpanOverviewTabProps> = ({
      );
    }
  
@@ -1376,7 +1466,8 @@ index 9a06ca70..869dd40f 100644
 +    startTime,
 +    hasError,
 +    lifecycle,
-+    progress,
++    elapsed,
++    lastSeen,
 +    abandonedMessage,
 +    httpMethod,
 +    httpUrl,
@@ -1445,10 +1536,10 @@ index 9a06ca70..869dd40f 100644
 -                      })}
 -                    </EuiLink>
 +                    <EuiIcon type="dot" color={statusColor} size="s" />
-                   </EuiFlexItem>
++                  </EuiFlexItem>
 +                  <EuiFlexItem grow={false}>
 +                    <EuiText size="s">{statusLabel}</EuiText>
-+                  </EuiFlexItem>
+                   </EuiFlexItem>
 +                  {hasError && onSwitchToErrorsTab && (
 +                    <EuiFlexItem grow={false}>
 +                      <EuiLink color="primary" onClick={onSwitchToErrorsTab}>
@@ -1475,17 +1566,17 @@ index 9a06ca70..869dd40f 100644
                defaultMessage: 'Duration',
              })}
 -            value={duration ? formatSpanDuration(duration) : '-'}
-+            value={progress?.elapsed ?? (duration ? formatSpanDuration(duration) : '-')}
++            value={elapsed ?? (duration ? formatSpanDuration(duration) : '-')}
            />
          </EuiFlexItem>
 -        <EuiFlexItem />
 +        <EuiFlexItem>
-+          {progress?.lastSeen && (
++          {lastSeen && (
 +            <OverviewField
 +              label={i18n.translate('explore.spanLifecycle.lastSeen', {
 +                defaultMessage: 'Last seen',
 +              })}
-+              value={progress.lastSeen}
++              value={lastSeen}
 +            />
 +          )}
 +        </EuiFlexItem>
@@ -1569,10 +1660,10 @@ index bc69d78e..488ff605 100644
    // Flatten the span object
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts
 new file mode 100644
-index 00000000..c2750a0b
+index 00000000..d0b64138
 --- /dev/null
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.test.ts
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,258 @@
 +/*
 + * Copyright OpenSearch Contributors
 + * SPDX-License-Identifier: Apache-2.0
@@ -1707,6 +1798,16 @@ index 00000000..c2750a0b
 +      expect(getLastSeenMs(withLastSeen(START_MS + 20_000, { loadedAtMs }))).toBe(loadedAtMs);
 +    });
 +
++    it('gives the end of an abandoned span when the attribute is after it', () => {
++      const abandoned = finishedSpan({
++        attributes: {
++          error: { type: 'abandoned' },
++          cicd: { span: { last_seen: (START_MS + 70_000) * 1_000_000 } },
++        },
++      });
++      expect(getLastSeenMs(abandoned)).toBeCloseTo(START_MS + 60_000, 2);
++    });
++
 +    it('applies the stamp to a span under _source', () => {
 +      const hit = { _source: withLastSeen(START_MS + 20_000), loadedAtMs: START_MS + 10_000 };
 +      expect(getLastSeenMs(hit)).toBe(START_MS + 10_000);
@@ -1823,10 +1924,10 @@ index 00000000..c2750a0b
 +});
 diff --git a/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts
 new file mode 100644
-index 00000000..18c4460d
+index 00000000..bff4723c
 --- /dev/null
 +++ b/src/plugins/explore/public/application/pages/traces/trace_details/public/utils/span_lifecycle.ts
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,102 @@
 +/*
 + * Copyright OpenSearch Contributors
 + * SPDX-License-Identifier: Apache-2.0
@@ -1862,8 +1963,8 @@ index 00000000..18c4460d
 +}
 +
 +/**
-+ * When the span's producer was last heard from, kept between the span's start and the time the
-+ * page loaded it, because the three times come from different clocks.
++ * When the span's producer was last heard from, kept between the span's start and its end, or the
++ * time the page loaded it if it is unfinished, because the times come from different clocks.
 + */
 +export function getLastSeenMs(span: any): number | undefined {
 +  const lastSeenNanos = getAttribute(span, 'cicd.span.last_seen');
@@ -1874,8 +1975,10 @@ index 00000000..18c4460d
 +  const lastSeenMs = Number(lastSeenNanos) / 1_000_000;
 +  if (!Number.isFinite(lastSeenMs)) return undefined;
 +
-+  const startMs = toMs(getSource(span).startTime) ?? -Infinity;
-+  return Math.min(Math.max(lastSeenMs, startMs), span.loadedAtMs ?? Infinity);
++  const { startTime, endTime } = getSource(span);
++  const startMs = toMs(startTime) ?? -Infinity;
++  const latestMs = getSpanLifecycle(span) === 'abandoned' ? toMs(endTime) : span.loadedAtMs;
++  return Math.min(Math.max(lastSeenMs, startMs), latestMs ?? Infinity);
 +}
 +
 +/** The status message of an abandoned span, which says why it was given up on. */

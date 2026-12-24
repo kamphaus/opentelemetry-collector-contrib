@@ -55,7 +55,7 @@ ERRORS = {
     "lint": ("lint_failed", "3 problems found"),
     "scan": ("abandoned", "no ended event within 1m0s"),
 }
-DURATIONS_S = {"build": 40, "scan": 60, "test": 90, "lint": 20, "deploy-prod": 130}
+DURATIONS_S = {"build": 40, "scan": 70, "test": 90, "lint": 20, "deploy-prod": 130}
 # How far a duration may be off: the connector looks for abandoned spans once
 # per second.
 DURATION_TOLERANCE_S = 3
@@ -196,10 +196,14 @@ def check_snapshot(name, doc, attributes=(LAST_SEEN,)):
     check(type(last_seen_of(doc)) is int, f"{name}: {LAST_SEEN} is an integer", doc)
 
 
-def check_final(name, doc):
+def check_final(name, doc, last_seen=None):
+    """last_seen is what the span must have kept from its last snapshot."""
     check(not is_unfinished(doc), f"{name}: endTime is set", doc)
     check(doc.get("durationInNanos", 0) > 0, f"{name}: durationInNanos is positive", doc)
-    check(LAST_SEEN not in doc["attributes"], f"{name}: no {LAST_SEEN}", doc)
+    if last_seen is None:
+        check(LAST_SEEN not in doc["attributes"], f"{name}: no {LAST_SEEN}", doc)
+    else:
+        check(last_seen_of(doc) == last_seen, f"{name}: {LAST_SEEN} is the one of the last snapshot", doc)
 
 
 def print_hits(title, hits):
@@ -249,7 +253,7 @@ def check_story():
     names = {span.id: name for name, span in story.spans.items()}
     print(f"trace {story.trace_id}")
 
-    previous = {}  # The last_seen of each span at the previous moment.
+    previous = {}  # The last_seen of each span when it was last unfinished.
     for at, finished in MOMENTS:
         story.play(until=at)
         print(f"--- {at} s")
@@ -266,7 +270,7 @@ def check_story():
             if name in unfinished:
                 check_snapshot(name, doc)
             else:
-                check_final(name, doc)
+                check_final(name, doc, previous[name] if name == send_events.SILENT else None)
                 check_story_end(name, doc)
 
         last_seen = {name: last_seen_of(docs[name]) for name in unfinished}
@@ -278,7 +282,7 @@ def check_story():
             check(now - last_seen[name] < FRESH_S * 1e9, f"{name}: {LAST_SEEN} is recent", docs[name])
             if name in previous:
                 check(last_seen[name] > previous[name], f"{name}: {LAST_SEEN} moved on", docs[name])
-        previous = last_seen
+        previous.update(last_seen)
 
         errors = {name: doc["attributes"][ERROR_TYPE] for name, doc in docs.items() if ERROR_TYPE in doc["attributes"]}
         expected = {name: error_type for name, (error_type, _) in ERRORS.items() if name in finished}
