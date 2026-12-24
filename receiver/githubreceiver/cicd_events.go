@@ -113,20 +113,16 @@ func newRunEvent(p eventPhase, run *github.WorkflowRun, sender string, now time.
 	lr := newEvent(traceID, spanID, now)
 	attrs := lr.Attributes()
 	start, end := correctActionTimestamps(run.GetRunStartedAt().Time, run.GetUpdatedAt().Time)
-	state := conventions.CICDPipelineRunStatePending
-	if run.GetStatus() == "in_progress" {
-		state = conventions.CICDPipelineRunStateExecuting
-	}
 
 	switch p {
 	case phaseStarted:
 		lr.SetEventName(eventRunStarted)
 		lr.SetTimestamp(pcommon.NewTimestampFromTime(start))
-		attrs.PutStr(string(state.Key), state.Value.AsString())
+		attrs.PutStr(string(conventions.CICDPipelineRunStateKey), runState(run))
 		putRunAttrs(attrs, run, sender)
 	case phaseProgress:
 		lr.SetEventName(eventRunProgress)
-		attrs.PutStr(string(state.Key), state.Value.AsString())
+		attrs.PutStr(string(conventions.CICDPipelineRunStateKey), runState(run))
 	case phaseHeartbeat:
 		lr.SetEventName(eventRunProgress)
 	case phaseEnded:
@@ -137,6 +133,14 @@ func newRunEvent(p eventPhase, run *github.WorkflowRun, sender string, now time.
 	}
 
 	return lr, nil
+}
+
+// runState returns the cicd.pipeline.run.state of a run that isn't completed.
+func runState(run *github.WorkflowRun) string {
+	if strings.EqualFold(run.GetStatus(), statusInProgress) {
+		return conventions.CICDPipelineRunStateExecuting.Value.AsString()
+	}
+	return conventions.CICDPipelineRunStatePending.Value.AsString()
 }
 
 // newJobEvent returns the event of a workflow job. The sender is empty if it

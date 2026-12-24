@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-github/v93/github"
 	"go.opentelemetry.io/collector/component"
@@ -22,7 +23,14 @@ import (
 	"go.uber.org/zap"
 )
 
-var errMissingEndpoint = errors.New("missing a receiver endpoint")
+var (
+	errMissingEndpoint = errors.New("missing a receiver endpoint")
+
+	// The texts of these errors are the body of the response.
+	errConvertEvent  = errors.New("failed to convert event")
+	errConsumeTraces = errors.New("failed to consume traces")
+	errSendCICDEvent = errors.New("failed to send CI/CD event")
+)
 
 const healthyResponse = `{"text": "GitHub receiver webhook is healthy"}`
 
@@ -38,6 +46,8 @@ type githubTracesReceiver struct {
 	logger        *zap.Logger
 	obsrecv       *receiverhelper.ObsReport
 	ghClient      *github.Client
+	// tracker decides on the CI/CD events. It's only used if sendsCICDEvents.
+	tracker *tracker
 }
 
 func newTracesReceiver(
@@ -76,6 +86,7 @@ func newTracesReceiver(
 		obsrecv:       obsrecv,
 		ghClient:      client,
 	}
+	gtr.tracker = newTracker(gtr.sendLogs, params.BuildInfo.Version, time.Now, params.Logger)
 
 	return gtr, nil
 }
@@ -140,9 +151,6 @@ func (gtr *githubTracesReceiver) Shutdown(_ context.Context) error {
 // returns a 200 response code.
 func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
-	if gtr.traceConsumer != nil {
-		ctx = gtr.obsrecv.StartTracesOp(ctx)
-	}
 
 	for k, v := range gtr.cfg.WebHook.RequiredHeaders {
 		if req.Header.Get(k) != string(v) {
@@ -167,23 +175,36 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		return
 	}
 
-	// convert builds the spans of a completed run or job.
+	var status string
+	// convert builds the spans of a completed run or job, and sendEvent sends the
+	// CI/CD event that the webhook leads to, if any.
 	var convert func() (ptrace.Traces, error)
+	var sendEvent func() error
 	switch e := event.(type) {
 	case *github.WorkflowRunEvent:
-		if strings.ToLower(e.GetWorkflowRun().GetStatus()) != "completed" {
-			gtr.logger.Debug("workflow run not complete, skipping...", zap.String("status", e.GetWorkflowRun().GetStatus()))
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		run := e.GetWorkflowRun()
+		status = run.GetStatus()
 		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowRun(e, p) }
-	case *github.WorkflowJobEvent:
-		if strings.ToLower(e.GetWorkflowJob().GetStatus()) != "completed" {
-			gtr.logger.Debug("workflow job not complete, skipping...", zap.String("status", e.GetWorkflowJob().GetStatus()))
-			w.WriteHeader(http.StatusNoContent)
-			return
+		sendEvent = func() error {
+			return gtr.tracker.handleRun(ctx, gtr.runResource(e.GetRepo(), runFields{
+				ID:           run.GetID(),
+				WorkflowName: run.GetName(),
+				HeadBranch:   run.GetHeadBranch(),
+				HeadSHA:      run.GetHeadSHA(),
+			}), e)
 		}
+	case *github.WorkflowJobEvent:
+		job := e.GetWorkflowJob()
+		status = job.GetStatus()
 		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowJob(e, p) }
+		sendEvent = func() error {
+			return gtr.tracker.handleJob(ctx, gtr.runResource(e.GetRepo(), runFields{
+				ID:           job.GetRunID(),
+				WorkflowName: job.GetWorkflowName(),
+				HeadBranch:   job.GetHeadBranch(),
+				HeadSHA:      job.GetHeadSHA(),
+			}), e)
+		}
 	case *github.PingEvent:
 		w.Header().Add("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -194,29 +215,61 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		return
 	}
 
-	// Without a traces pipeline, no spans are built.
-	if gtr.traceConsumer == nil {
-		w.WriteHeader(http.StatusOK)
+	completed := strings.EqualFold(status, statusCompleted)
+	if !completed && !gtr.sendsCICDEvents() {
+		gtr.logger.Debug("workflow run or job not complete, skipping...", zap.String("event_type", eventType), zap.String("status", status))
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+
+	// The spans go first, so that the event can neither stop nor delay them. Both
+	// are attempted, also if one fails.
+	var errs []error
+	if completed && gtr.traceConsumer != nil {
+		if err := gtr.sendSpans(ctx, eventType, convert); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if gtr.sendsCICDEvents() {
+		if err := sendEvent(); err != nil {
+			gtr.logger.Error("failed to send CI/CD event", zap.String("event_type", eventType), zap.Error(err))
+			errs = append(errs, errSendCICDEvent)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// sendsCICDEvents says whether webhooks lead to CI/CD events.
+func (gtr *githubTracesReceiver) sendsCICDEvents() bool {
+	return gtr.cfg.WebHook.CICDEvents.Enabled && gtr.logsConsumer != nil
+}
+
+// sendSpans converts a webhook to spans and sends them to the traces pipeline,
+// which must exist.
+func (gtr *githubTracesReceiver) sendSpans(ctx context.Context, eventType string, convert func() (ptrace.Traces, error)) error {
+	ctx = gtr.obsrecv.StartTracesOp(ctx)
 
 	td, err := convert()
 	if err != nil {
+		gtr.obsrecv.EndTracesOp(ctx, "protobuf", 0, err)
 		gtr.logger.Error("failed to convert webhook to spans", zap.String("event_type", eventType), zap.Error(err))
-		http.Error(w, "failed to convert event", http.StatusInternalServerError)
-		return
+		return errConvertEvent
 	}
 
-	if td.SpanCount() > 0 {
+	// The consumer owns the data once it has it.
+	count := td.SpanCount()
+	if count > 0 {
 		err = gtr.traceConsumer.ConsumeTraces(ctx, td)
-		if err != nil {
-			http.Error(w, "failed to consume traces", http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
 	}
-
-	gtr.obsrecv.EndTracesOp(ctx, "protobuf", td.SpanCount(), err)
+	gtr.obsrecv.EndTracesOp(ctx, "protobuf", count, err)
+	if err != nil {
+		return errConsumeTraces
+	}
+	return nil
 }
 
 // sendLogs sends CI/CD events to the logs pipeline, which must exist.

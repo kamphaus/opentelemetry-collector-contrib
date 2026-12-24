@@ -5,8 +5,8 @@ package githubreceiver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -19,9 +19,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/otel/codes"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -101,13 +104,13 @@ func TestLogsWithoutFlag(t *testing.T) {
 
 func TestSharedServer(t *testing.T) {
 	tests := []struct {
-		name          string
-		startLogs     bool
-		shutdownFirst bool
+		name                 string
+		startLogs            bool
+		shutDownInStartOrder bool
 	}{
-		{name: "traces first, shut down in start order", shutdownFirst: true},
+		{name: "traces first, shut down in start order", shutDownInStartOrder: true},
 		{name: "traces first, shut down in reverse order"},
-		{name: "logs first, shut down in start order", startLogs: true, shutdownFirst: true},
+		{name: "logs first, shut down in start order", startLogs: true, shutDownInStartOrder: true},
 		{name: "logs first, shut down in reverse order", startLogs: true},
 	}
 
@@ -134,7 +137,7 @@ func TestSharedServer(t *testing.T) {
 			assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_job", testJobEvent("completed", 1)))
 			assert.Positive(t, sink.SpanCount())
 
-			if !tt.shutdownFirst {
+			if !tt.shutDownInStartOrder {
 				first, second = second, first
 			}
 			assert.NoError(t, first.Shutdown(t.Context()))
@@ -221,7 +224,202 @@ func TestSendLogs(t *testing.T) {
 	require.NoError(t, gtr.sendLogs(t.Context(), ld))
 	assert.Equal(t, 1, sink.LogRecordCount())
 
-	errRefused := errors.New("refused")
 	gtr.logsConsumer = consumertest.NewErr(errRefused)
 	assert.ErrorIs(t, gtr.sendLogs(t.Context(), ld), errRefused)
+}
+
+// handleWebhook gives a webhook to the receiver without a server and returns the response.
+func handleWebhook(t *testing.T, gtr *githubTracesReceiver, eventType string, event any) *httptest.ResponseRecorder {
+	payload, err := json.Marshal(event)
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/events", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", eventType)
+	w := httptest.NewRecorder()
+	gtr.handleReq(w, req)
+	return w
+}
+
+// newCICDEventsTestReceiver returns a receiver with CI/CD events enabled.
+func newCICDEventsTestReceiver(t *testing.T, traces consumer.Traces, logs consumer.Logs) *githubTracesReceiver {
+	cfg := createDefaultConfig().(*Config)
+	cfg.WebHook.CICDEvents.Enabled = true
+	gtr, err := newTracesReceiver(receivertest.NewNopSettings(metadata.Type), cfg, traces)
+	require.NoError(t, err)
+	gtr.logsConsumer = logs
+	return gtr
+}
+
+func TestEventsThroughFactory(t *testing.T) {
+	cfg := newCICDEventsTestConfig(t)
+	factory := NewFactory()
+	set := receivertest.NewNopSettings(metadata.Type)
+	set.BuildInfo.Version = "1.2.3"
+	tracesSink, logsSink := new(consumertest.TracesSink), new(consumertest.LogsSink)
+
+	traces, err := factory.CreateTraces(t.Context(), set, cfg, tracesSink)
+	require.NoError(t, err)
+	logs, err := factory.CreateLogs(t.Context(), set, cfg, logsSink)
+	require.NoError(t, err)
+	startComponent(t, traces)
+	startComponent(t, logs)
+
+	run := readEvent[github.WorkflowRunEvent](t, "run-requested")
+	assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_run", run))
+	job := readEvent[github.WorkflowJobEvent](t, "job-completed")
+	assert.Equal(t, http.StatusOK, postWebhook(t, webhookURL(cfg), "workflow_job", job))
+
+	assert.Positive(t, tracesSink.SpanCount())
+	require.Len(t, logsSink.AllLogs(), 2)
+	wantResource := newEventTestReceiver(t).runResource(run.GetRepo(), runResourceFields(run.GetWorkflowRun())).Attributes().AsRaw()
+	for i, name := range []string{eventRunStarted, eventTaskEnded} {
+		ld := logsSink.AllLogs()[i]
+		assert.Equal(t, name, eventOf(ld).EventName())
+		assert.Equal(t, wantResource, ld.ResourceLogs().At(0).Resource().Attributes().AsRaw())
+		assert.Equal(t, "1.2.3", ld.ResourceLogs().At(0).ScopeLogs().At(0).Scope().Version())
+	}
+}
+
+// The Resource is the same, whether a run or one of its jobs comes first.
+func TestResourceFromWebhook(t *testing.T) {
+	run := readEvent[github.WorkflowRunEvent](t, "run-requested")
+	want := newEventTestReceiver(t).runResource(run.GetRepo(), runResourceFields(run.GetWorkflowRun())).Attributes().AsRaw()
+
+	for eventType, event := range map[string]any{
+		"workflow_run": run,
+		"workflow_job": readEvent[github.WorkflowJobEvent](t, "job-queued"),
+	} {
+		t.Run(eventType, func(t *testing.T) {
+			logs := new(consumertest.LogsSink)
+			gtr := newCICDEventsTestReceiver(t, nil, logs)
+
+			require.Equal(t, http.StatusOK, handleWebhook(t, gtr, eventType, event).Code)
+			require.Len(t, logs.AllLogs(), 1)
+			assert.Equal(t, want, logs.AllLogs()[0].ResourceLogs().At(0).Resource().Attributes().AsRaw())
+		})
+	}
+}
+
+func TestSpansFirst(t *testing.T) {
+	runWithoutSpans := testRunWebhook(1, 1, "completed")
+	runWithoutSpans.WorkflowRun.ReferencedWorkflows = []*github.ReferencedWorkflow{{Path: new("no-ref.yml")}}
+
+	tests := []struct {
+		name                     string
+		event                    *github.WorkflowRunEvent
+		refuseTraces, refuseLogs bool
+		wantCalls                []string
+		wantStatus               int
+	}{
+		{name: "both accept", wantCalls: []string{"traces", "logs"}, wantStatus: http.StatusOK},
+		{name: "traces refuse", refuseTraces: true, wantCalls: []string{"traces", "logs"}, wantStatus: http.StatusInternalServerError},
+		{name: "logs refuse", refuseLogs: true, wantCalls: []string{"traces", "logs"}, wantStatus: http.StatusInternalServerError},
+		{name: "both refuse", refuseTraces: true, refuseLogs: true, wantCalls: []string{"traces", "logs"}, wantStatus: http.StatusInternalServerError},
+		{name: "converting to spans fails", event: runWithoutSpans, wantCalls: []string{"logs"}, wantStatus: http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			record := func(name string, refuse bool) error {
+				calls = append(calls, name)
+				if refuse {
+					return errRefused
+				}
+				return nil
+			}
+			traces, err := consumer.NewTraces(func(context.Context, ptrace.Traces) error { return record("traces", tt.refuseTraces) })
+			require.NoError(t, err)
+			logs, err := consumer.NewLogs(func(context.Context, plog.Logs) error { return record("logs", tt.refuseLogs) })
+			require.NoError(t, err)
+			gtr := newCICDEventsTestReceiver(t, traces, logs)
+
+			event := tt.event
+			if event == nil {
+				event = testRunWebhook(1, 1, "completed")
+			}
+			assert.Equal(t, tt.wantStatus, handleWebhook(t, gtr, "workflow_run", event).Code)
+			assert.Equal(t, tt.wantCalls, calls)
+		})
+	}
+}
+
+func TestResponses(t *testing.T) {
+	requireEvents := func(t *testing.T, want int, logs *consumertest.LogsSink) {
+		require.Equal(t, want, logs.LogRecordCount())
+	}
+
+	t.Run("flag on", func(t *testing.T) {
+		logs := new(consumertest.LogsSink)
+		gtr := newCICDEventsTestReceiver(t, consumertest.NewNop(), logs)
+
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "in_progress")).Code)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_job", testJobWebhook(10, "in_progress")).Code)
+		requireEvents(t, 2, logs)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "queued")).Code)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_job", testJobWebhook(10, "queued")).Code)
+		requireEvents(t, 2, logs)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "completed")).Code)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_job", testJobWebhook(10, "completed")).Code)
+		requireEvents(t, 4, logs)
+	})
+
+	t.Run("flag on, refused event", func(t *testing.T) {
+		gtr := newCICDEventsTestReceiver(t, consumertest.NewNop(), consumertest.NewErr(errRefused))
+
+		assert.Equal(t, http.StatusInternalServerError, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "queued")).Code)
+		assert.Equal(t, http.StatusInternalServerError, handleWebhook(t, gtr, "workflow_job", testJobWebhook(10, "in_progress")).Code)
+	})
+
+	t.Run("flag on, no logs pipeline", func(t *testing.T) {
+		gtr := newCICDEventsTestReceiver(t, consumertest.NewNop(), nil)
+
+		assert.Equal(t, http.StatusNoContent, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "in_progress")).Code)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "completed")).Code)
+	})
+
+	t.Run("flag off", func(t *testing.T) {
+		logs := new(consumertest.LogsSink)
+		gtr := newCICDEventsTestReceiver(t, consumertest.NewNop(), logs)
+		gtr.cfg.WebHook.CICDEvents.Enabled = false
+
+		assert.Equal(t, http.StatusNoContent, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "in_progress")).Code)
+		assert.Equal(t, http.StatusNoContent, handleWebhook(t, gtr, "workflow_job", testJobWebhook(10, "queued")).Code)
+		assert.Equal(t, http.StatusOK, handleWebhook(t, gtr, "workflow_run", testRunWebhook(1, 1, "completed")).Code)
+		requireEvents(t, 0, logs)
+	})
+}
+
+// Every traces operation of the receiver's own telemetry must end.
+func TestTracesOperationEnds(t *testing.T) {
+	unconvertible := testRunWebhook(1, 1, "completed")
+	unconvertible.WorkflowRun.ReferencedWorkflows = []*github.ReferencedWorkflow{{Path: new("no-ref.yml")}}
+
+	tests := []struct {
+		name     string
+		event    *github.WorkflowRunEvent
+		consumer consumer.Traces
+		want     codes.Code
+		wantBody string
+	}{
+		{name: "accepted", event: testRunWebhook(1, 1, "completed"), consumer: consumertest.NewNop(), want: codes.Unset},
+		{name: "refused", event: testRunWebhook(1, 1, "completed"), consumer: consumertest.NewErr(errRefused), want: codes.Error, wantBody: "failed to consume traces\n"},
+		{name: "unconvertible", event: unconvertible, consumer: consumertest.NewNop(), want: codes.Error, wantBody: "failed to convert event\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tel := componenttest.NewTelemetry()
+			t.Cleanup(func() { assert.NoError(t, tel.Shutdown(context.WithoutCancel(t.Context()))) })
+			set := receivertest.NewNopSettings(metadata.Type)
+			set.TelemetrySettings = tel.NewTelemetrySettings()
+			gtr, err := newTracesReceiver(set, createDefaultConfig().(*Config), tt.consumer)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantBody, handleWebhook(t, gtr, "workflow_run", tt.event).Body.String())
+
+			spans := tel.SpanRecorder.Ended()
+			require.Len(t, spans, 1)
+			assert.Contains(t, spans[0].Name(), "TraceDataReceived")
+			assert.Equal(t, tt.want, spans[0].Status().Code)
+		})
+	}
 }
