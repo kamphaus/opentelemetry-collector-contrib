@@ -20,10 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver/receivertest"
 	"go.opentelemetry.io/otel/codes"
 	"go.uber.org/zap"
@@ -101,6 +103,8 @@ func TestLogsWithoutFlag(t *testing.T) {
 	logs, err := NewFactory().CreateLogs(t.Context(), receivertest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
 
 	assert.ErrorContains(t, err, "webhook.cicd_events.enabled")
+	// The receiver_creator goes on without logs only for this error.
+	assert.ErrorIs(t, err, pipeline.ErrSignalNotSupported)
 	assert.Nil(t, logs)
 }
 
@@ -271,6 +275,53 @@ func TestWebhookWithoutRunOrJob(t *testing.T) {
 			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 			assert.Zero(t, logs.LogRecordCount())
 			assert.Empty(t, gtr.tracker.entries)
+		})
+	}
+}
+
+// Custom properties can have several values, which GitHub sends as a list.
+func TestServiceNameIsNotAString(t *testing.T) {
+	run := testRunWebhook(2, 1, "completed")
+	job := testJobEvent("completed", 1)
+	for eventType, event := range map[string]any{"workflow_run": run, "workflow_job": job} {
+		t.Run(eventType, func(t *testing.T) {
+			for _, repo := range []*github.Repository{run.Repo, job.Repo} {
+				repo.CustomProperties = map[string]any{"service_name": []string{"a", "b"}}
+			}
+			traces, logs := new(consumertest.TracesSink), new(consumertest.LogsSink)
+			gtr := newCICDEventsTestReceiver(t, traces, logs)
+
+			require.Equal(t, http.StatusOK, handleWebhook(t, gtr, eventType, event).Code)
+
+			require.Len(t, logs.AllLogs(), 1)
+			assert.Equal(t, "repo", logs.AllLogs()[0].ResourceLogs().At(0).Resource().Attributes().AsRaw()["service.name"])
+			require.Len(t, traces.AllTraces(), 1)
+			assert.Equal(t, "repo", traces.AllTraces()[0].ResourceSpans().At(0).Resource().Attributes().AsRaw()["service.name"])
+		})
+	}
+}
+
+func TestWarningWithoutSecret(t *testing.T) {
+	tests := []struct {
+		name   string
+		secret configopaque.String
+		logs   consumer.Logs
+		want   int
+	}{
+		{name: "no secret", logs: consumertest.NewNop(), want: 1},
+		{name: "secret", secret: "secret", logs: consumertest.NewNop()},
+		{name: "no events"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, observed := observer.New(zapcore.WarnLevel)
+			gtr := newCICDEventsTestReceiver(t, consumertest.NewNop(), tt.logs)
+			gtr.logger = zap.New(core)
+			gtr.cfg = newCICDEventsTestConfig(t)
+			gtr.cfg.WebHook.Secret = tt.secret
+			startComponent(t, gtr)
+
+			assert.Equal(t, tt.want, observed.FilterMessageSnippet("webhook.secret").Len())
 		})
 	}
 }

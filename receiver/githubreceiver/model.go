@@ -268,14 +268,15 @@ func splitRefWorkflowPath(path string) (fileName string, err error) {
 // according to the semantic conventions for service.name and an error.
 // https://opentelemetry.io/docs/specs/semconv/attributes-registry/service/#service-attributes
 func (gtr *githubTracesReceiver) getServiceName(customProps any, repoName string) (string, error) {
+	// customProps is the value of the `service_name` property, or nil if there is
+	// none. A property with several values isn't a string, and counts as not set.
+	customName, hasCustomName := customProps.(string)
 	switch {
 	case gtr.cfg.WebHook.ServiceName != "":
 		formatted := formatString(gtr.cfg.WebHook.ServiceName)
 		return formatted, nil
-	// customProps would be an index map[string]interface{} passed in but should
-	// only be non-nil if the index of `service_name` exists
-	case customProps != nil:
-		formatted := formatString(customProps.(string))
+	case hasCustomName:
+		formatted := formatString(customName)
 		return formatted, nil
 	case repoName != "":
 		formatted := formatString(repoName)

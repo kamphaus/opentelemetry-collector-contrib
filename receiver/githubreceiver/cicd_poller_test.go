@@ -1212,6 +1212,7 @@ func TestShutdownDuringCheck(t *testing.T) {
 		gtr := newCICDEventsTestReceiver(t, nil, logs)
 		gtr.logger = zap.New(core)
 		gtr.cfg = newPollingConfig(t, api)
+		gtr.cfg.WebHook.Secret = "secret" // Without one, there is a warning.
 		gtr.tracker.entries[run1] = &runEntry{Owner: "org", Repo: "repo", Key: run1, Added: time.Now(), Jobs: map[int64]*spanState{}}
 		require.NoError(t, gtr.Start(t.Context(), storagetest.NewStorageHost().WithExtension(authID, testAuth{})))
 		return gtr, observed

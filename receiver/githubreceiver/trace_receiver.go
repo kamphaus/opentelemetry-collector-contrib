@@ -113,6 +113,9 @@ func (gtr *githubTracesReceiver) Start(ctx context.Context, host component.Host)
 	if gtr.cfg.WebHook.CICDEvents.Enabled && gtr.logsConsumer == nil {
 		gtr.logger.Warn("webhook.cicd_events is enabled, but there is no logs pipeline for this receiver; no CI/CD events are sent")
 	}
+	if gtr.sendsCICDEvents() && gtr.cfg.WebHook.Secret == "" {
+		gtr.logger.Warn("webhook.secret is not set, so anyone who can reach the webhook endpoint can add workflow runs to the list of open runs, which takes memory, storage and calls to GitHub's API")
+	}
 
 	// This comes first, as it leaves nothing to clean up if a later step fails.
 	apiClient, err := gtr.newAPIClient(ctx, host)

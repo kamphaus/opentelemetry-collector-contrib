@@ -464,6 +464,7 @@ func TestBlockedStorage(t *testing.T) {
 	r := startTestReceiver(t, cfg, storagetest.NewStorageHost().WithExtension(storageID, ext), zap.New(core), new(consumertest.LogsSink))
 	defer func() { assert.NoError(t, r.Shutdown(t.Context())) }()
 	defer unblock()
+	observed.TakeAll() // The start warns about the missing secret.
 
 	url := webhookURL(cfg)
 	assert.Equal(t, http.StatusOK, postWebhook(t, url, "workflow_run", testRunWebhook(1, 1, "queued")))
@@ -693,6 +694,7 @@ func startBlockedWebhook(t *testing.T, ext *testStorage) (gtr *githubTracesRecei
 	gtr.cfg.WebHook.ServerConfig.NetAddr.Endpoint = "localhost:0"
 	gtr.cfg.WebHook.CICDEvents.Storage = &storageID
 	require.NoError(t, gtr.Start(t.Context(), storagetest.NewStorageHost().WithExtension(storageID, ext)))
+	observed.TakeAll() // The start warns about the missing secret.
 
 	req := newWebhookRequest(t, "workflow_run", testRunWebhook(1, 1, "completed"))
 	handled = make(chan struct{})

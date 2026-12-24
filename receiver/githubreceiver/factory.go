@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/scraper"
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
@@ -41,8 +42,10 @@ var (
 		githubscraper.TypeStr: &githubscraper.Factory{},
 	}
 
-	errConfigNotValid       = errors.New("configuration is not valid for the github receiver")
-	errCICDEventsNotEnabled = errors.New("the github receiver is in a logs pipeline, which needs webhook.cicd_events.enabled to be true")
+	errConfigNotValid = errors.New("configuration is not valid for the github receiver")
+	// The receiver_creator tries every signal that has a pipeline, and only goes on
+	// without the ones that fail with ErrSignalNotSupported.
+	errCICDEventsNotEnabled = fmt.Errorf("the github receiver is in a logs pipeline, which needs webhook.cicd_events.enabled to be true: %w", pipeline.ErrSignalNotSupported)
 
 	// receivers holds the webhook receivers, so that traces and logs of the
 	// same configuration share one server.
