@@ -618,12 +618,11 @@ With the events enabled (and a logs pipeline):
 * Webhooks for runs and jobs that aren't `completed` are answered with `200`
   instead of `204`.
 * If the logs pipeline refuses an event, the response is `500`. The spans are
-  sent first, so they were sent even then. GitHub doesn't redeliver failed
-  webhooks by itself, but you can redeliver one by hand in the App's settings on
-  GitHub. If you redeliver a `completed` webhook, its spans are sent a second
-  time. Without `auth`, the event is otherwise lost. Only a later webhook of
-  the same run or job can still send `started`. With `auth`, a later check makes
-  up for it.
+  sent first, so they were sent even then. With `auth`, a later check makes up
+  for the event. Without `auth`, it is lost: only a later webhook of the same run
+  or job can still send `started`. GitHub doesn't redeliver failed webhooks by
+  itself, but you can redeliver one by hand in the App's settings on GitHub. If
+  you redeliver a `completed` webhook, its spans are sent a second time.
 
 The receiver sends the events of one run one at a time. So webhooks of the same
 run (and of its jobs) wait for each other while the logs pipeline is slow. The
@@ -643,9 +642,9 @@ Webhooks that arrive while the collector is down are lost.
 * **Without `storage`**, a restart also forgets the open runs. If the
   `completed` webhook of a run or job was lost, no check sends its `ended`, so
   it stays open at the consumer. A later webhook of the run or of one of its jobs
-  puts the run back on the list, and with `auth` it's checked again. A quiet run or job gets no heartbeats until its
-  next webhook. `started` can be sent a second time, with the same IDs,
-  timestamp and shared values.
+  puts the run back on the list, and with `auth` it's checked again. A quiet run
+  or job gets no heartbeats until its next webhook. `started` can be sent a
+  second time, with the same IDs, timestamp and shared values.
 * **With `storage`**, the list is loaded again at the start. With `auth`, the
   checks then send the `ended` events that were missed for the runs on the list.
   This is the main reason to configure `storage`. The list is saved in the
