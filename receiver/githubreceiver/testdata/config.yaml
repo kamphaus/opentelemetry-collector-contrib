@@ -26,6 +26,14 @@ receivers:
       health_path: "health/path"
       required_headers:
         key: value-present
+      cicd_events:
+        enabled: true
+        poll_interval: 1m
+        storage: file_storage/github
+        endpoint: https://github.example.com
+        timeout: 20s
+        auth:
+          authenticator: githubappauth
 
 processors:
   nop:

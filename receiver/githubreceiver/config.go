@@ -22,6 +22,8 @@ import (
 const (
 	scrapersKey = "scrapers"
 
+	minPollInterval = 30 * time.Second
+
 	// GitHub Delivery Headers: https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers
 	defaultGitHubHookIDHeader       = "X-GitHub-Hook-ID"    // Unique identifier of the webhook.
 	defaultGitHubEventHeader        = "X-GitHub-Event"      // The name of the event that triggered the delivery.
@@ -47,6 +49,16 @@ type WebHook struct {
 	Secret            configopaque.String            `mapstructure:"secret"`           // secret for webhook
 	ServiceName       string                         `mapstructure:"service_name"`
 	IncludeSpanEvents bool                           `mapstructure:"include_span_events"` // attach raw webhook event JSON as span events
+	CICDEvents        CICDEventsConfig               `mapstructure:"cicd_events"`         // CI/CD lifecycle events sent as logs
+}
+
+// CICDEventsConfig configures the CI/CD lifecycle events, which are sent to the
+// logs pipeline.
+type CICDEventsConfig struct {
+	Enabled      bool                    `mapstructure:"enabled"`       // default is false
+	PollInterval time.Duration           `mapstructure:"poll_interval"` // how often open runs are checked. Default is 5m, at least 30s
+	Storage      *component.ID           `mapstructure:"storage"`       // optional storage extension for the list of open runs
+	ClientConfig confighttp.ClientConfig `mapstructure:",squash"`       // client for the GitHub API
 }
 
 type GitHubHeaders struct {
@@ -64,6 +76,7 @@ var (
 	errRequiredHeader              = errors.New("both key and value are required to assign a required_header")
 	errRequireOneScraper           = errors.New("must specify at least one scraper")
 	errGitHubHeader                = errors.New("github default headers [X-GitHub-Event, X-GitHub-Delivery, X-GitHub-Hook-ID, X-Hub-Signature-256] cannot be configured")
+	errPollIntervalTooShort        = errors.New("poll_interval must be at least 30s")
 )
 
 // Validate the configuration passed through the OTEL config.yaml
@@ -98,6 +111,10 @@ func (cfg *Config) Validate() error {
 		if _, exists := cfg.WebHook.GitHubHeaders.Fixed[key]; exists {
 			errs = multierr.Append(errs, errGitHubHeader)
 		}
+	}
+
+	if cfg.WebHook.CICDEvents.Enabled && cfg.WebHook.CICDEvents.PollInterval < minPollInterval {
+		errs = multierr.Append(errs, errPollIntervalTooShort)
 	}
 
 	return errs

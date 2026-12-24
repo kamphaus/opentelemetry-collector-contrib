@@ -1,4 +1,19 @@
 $defs:
+  cicd_events_config:
+    description: CICDEventsConfig configures the CI/CD lifecycle events, which are sent to the logs pipeline.
+    type: object
+    properties:
+      enabled:
+        type: boolean
+      poll_interval:
+        type: string
+        format: duration
+      storage:
+        x-pointer: true
+        type: string
+        x-customType: go.opentelemetry.io/collector/component.ID
+    allOf:
+      - $ref: go.opentelemetry.io/collector/config/confighttp.client_config
   git_hub_headers:
     type: object
     properties:
@@ -13,6 +28,8 @@ $defs:
   web_hook:
     type: object
     properties:
+      cicd_events:
+        $ref: cicd_events_config
       health_path:
         type: string
       include_span_events:

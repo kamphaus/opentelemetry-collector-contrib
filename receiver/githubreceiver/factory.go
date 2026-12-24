@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/collector/scraper"
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/sharedcomponent"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver/internal"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver/internal/scraper/githubscraper"
@@ -31,6 +32,8 @@ const (
 	defaultHealthPath        = "/health"
 	defaultEndpoint          = "localhost:8080"
 	defaultIncludeSpanEvents = false
+	defaultPollInterval      = 5 * time.Minute
+	defaultHTTPTimeout       = 15 * time.Second
 )
 
 var (
@@ -38,7 +41,12 @@ var (
 		githubscraper.TypeStr: &githubscraper.Factory{},
 	}
 
-	errConfigNotValid = errors.New("configuration is not valid for the github receiver")
+	errConfigNotValid       = errors.New("configuration is not valid for the github receiver")
+	errCICDEventsNotEnabled = errors.New("the github receiver is in a logs pipeline, which needs webhook.cicd_events.enabled to be true")
+
+	// receivers holds the webhook receivers, so that traces and logs of the
+	// same configuration share one server.
+	receivers = sharedcomponent.NewSharedComponents()
 )
 
 // NewFactory creates a factory for the github receiver
@@ -48,6 +56,7 @@ func NewFactory() receiver.Factory {
 		createDefaultConfig,
 		receiver.WithMetrics(createMetricsReceiver, metadata.MetricsStability),
 		receiver.WithTraces(createTracesReceiver, metadata.TracesStability),
+		receiver.WithLogs(createLogsReceiver, metadata.LogsStability),
 	)
 }
 
@@ -69,6 +78,8 @@ func createDefaultConfig() component.Config {
 	serverConfig.NetAddr = netAddr
 	serverConfig.ReadTimeout = defaultReadTimeout
 	serverConfig.WriteTimeout = defaultWriteTimeout
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Timeout = defaultHTTPTimeout
 	return &Config{
 		ControllerConfig:     scraperhelper.NewDefaultControllerConfig(),
 		MetricsBuilderConfig: metadata.NewDefaultMetricsBuilderConfig(),
@@ -88,6 +99,10 @@ func createDefaultConfig() component.Config {
 			Path:              defaultPath,
 			HealthPath:        defaultHealthPath,
 			IncludeSpanEvents: defaultIncludeSpanEvents,
+			CICDEvents: CICDEventsConfig{
+				PollInterval: defaultPollInterval,
+				ClientConfig: clientConfig,
+			},
 		},
 	}
 }
@@ -131,7 +146,52 @@ func createTracesReceiver(
 		return nil, errConfigNotValid
 	}
 
-	return newTracesReceiver(params, conf, consumer)
+	r, err := getOrAddWebhookReceiver(params, conf)
+	if err != nil {
+		return nil, err
+	}
+
+	r.Unwrap().(*githubTracesReceiver).traceConsumer = consumer
+	return r, nil
+}
+
+func createLogsReceiver(
+	_ context.Context,
+	params receiver.Settings,
+	cfg component.Config,
+	consumer consumer.Logs,
+) (receiver.Logs, error) {
+	// check that the configuration is valid
+	conf, ok := cfg.(*Config)
+	if !ok {
+		return nil, errConfigNotValid
+	}
+
+	if !conf.WebHook.CICDEvents.Enabled {
+		return nil, errCICDEventsNotEnabled
+	}
+
+	r, err := getOrAddWebhookReceiver(params, conf)
+	if err != nil {
+		return nil, err
+	}
+
+	r.Unwrap().(*githubTracesReceiver).logsConsumer = consumer
+	return r, nil
+}
+
+// getOrAddWebhookReceiver returns the webhook receiver of the configuration,
+// without consumers if it's new.
+func getOrAddWebhookReceiver(params receiver.Settings, cfg *Config) (*sharedcomponent.SharedComponent, error) {
+	// Create the receiver up front: sharedcomponent keeps whatever the create
+	// function returns, also if creating failed. An unused one is discarded,
+	// as it holds no resources before Start.
+	gtr, err := newTracesReceiver(params, cfg, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return receivers.GetOrAdd(cfg, func() component.Component { return gtr }), nil
 }
 
 func createAddScraperOpts(

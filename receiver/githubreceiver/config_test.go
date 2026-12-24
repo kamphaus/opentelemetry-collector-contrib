@@ -11,9 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configauth"
 	"go.opentelemetry.io/collector/config/confighttp"
 	"go.opentelemetry.io/collector/config/confignet"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/otelcol/otelcoltest"
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
@@ -68,6 +70,7 @@ func TestLoadConfig(t *testing.T) {
 				"X-Hub-Signature-256": "",
 			},
 		},
+		CICDEvents: defaultCICDEventsConfig(),
 	}
 
 	assert.Equal(t, defaultConfigGitHubReceiver, r0)
@@ -80,6 +83,13 @@ func TestLoadConfig(t *testing.T) {
 	}
 	expectedServerConfig.ReadTimeout = 500 * time.Millisecond
 	expectedServerConfig.WriteTimeout = 500 * time.Millisecond
+	storageID := component.MustNewIDWithName("file_storage", "github")
+	expectedClientConfig := confighttp.NewDefaultClientConfig()
+	expectedClientConfig.Endpoint = "https://github.example.com"
+	expectedClientConfig.Timeout = 20 * time.Second
+	expectedClientConfig.Auth = configoptional.Some(configauth.Config{
+		AuthenticatorID: component.MustNewID("githubappauth"),
+	})
 	expectedConfig := &Config{
 		ControllerConfig: scraperhelper.ControllerConfig{
 			CollectionInterval: 30 * time.Second,
@@ -107,10 +117,77 @@ func TestLoadConfig(t *testing.T) {
 					"X-Hub-Signature-256": "",
 				},
 			},
+			CICDEvents: CICDEventsConfig{
+				Enabled:      true,
+				PollInterval: time.Minute,
+				Storage:      &storageID,
+				ClientConfig: expectedClientConfig,
+			},
 		},
 	}
 
 	assert.Equal(t, expectedConfig, r1)
+}
+
+// defaultCICDEventsConfig is what a receiver without `cicd_events` settings gets.
+func defaultCICDEventsConfig() CICDEventsConfig {
+	clientConfig := confighttp.NewDefaultClientConfig()
+	clientConfig.Timeout = 15 * time.Second
+	return CICDEventsConfig{
+		PollInterval: 5 * time.Minute,
+		ClientConfig: clientConfig,
+	}
+}
+
+func TestDefaultCICDEventsConfig(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+
+	assert.Equal(t, defaultCICDEventsConfig(), cfg.WebHook.CICDEvents)
+}
+
+func TestValidateCICDEventsPollInterval(t *testing.T) {
+	tests := []struct {
+		name         string
+		enabled      bool
+		pollInterval time.Duration
+		wantErr      string
+	}{
+		{
+			name:         "too short",
+			enabled:      true,
+			pollInterval: 29 * time.Second,
+			wantErr:      "poll_interval must be at least 30s",
+		},
+		{
+			name:         "minimum",
+			enabled:      true,
+			pollInterval: 30 * time.Second,
+		},
+		{
+			name:         "too short but disabled",
+			enabled:      false,
+			pollInterval: 29 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.Scrapers = map[string]internal.Config{
+				githubscraper.TypeStr: (&githubscraper.Factory{}).CreateDefaultConfig(),
+			}
+			cfg.WebHook.CICDEvents.Enabled = tt.enabled
+			cfg.WebHook.CICDEvents.PollInterval = tt.pollInterval
+
+			err := cfg.Validate()
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestLoadInvalidConfig_NoScrapers(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/receiver"
 	"go.opentelemetry.io/collector/receiver/receiverhelper"
@@ -25,8 +26,11 @@ var errMissingEndpoint = errors.New("missing a receiver endpoint")
 
 const healthyResponse = `{"text": "GitHub receiver webhook is healthy"}`
 
+// githubTracesReceiver receives GitHub webhooks. Despite its name, it serves
+// both the traces and the logs pipeline; the consumer of a missing one is nil.
 type githubTracesReceiver struct {
 	traceConsumer consumer.Traces
+	logsConsumer  consumer.Logs
 	cfg           *Config
 	server        *http.Server
 	shutdownWG    sync.WaitGroup
@@ -85,6 +89,10 @@ func (gtr *githubTracesReceiver) Start(ctx context.Context, host component.Host)
 		return nil
 	}
 
+	if gtr.cfg.WebHook.CICDEvents.Enabled && gtr.logsConsumer == nil {
+		gtr.logger.Warn("webhook.cicd_events is enabled, but there is no logs pipeline for this receiver; no CI/CD events are sent")
+	}
+
 	// create listener from config
 	ln, err := gtr.cfg.WebHook.ServerConfig.ToListener(ctx)
 	if err != nil {
@@ -131,7 +139,10 @@ func (gtr *githubTracesReceiver) Shutdown(_ context.Context) error {
 // handleReq handles incoming request sent to the webhook endpoint. On success
 // returns a 200 response code.
 func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Request) {
-	ctx := gtr.obsrecv.StartTracesOp(req.Context())
+	ctx := req.Context()
+	if gtr.traceConsumer != nil {
+		ctx = gtr.obsrecv.StartTracesOp(ctx)
+	}
 
 	for k, v := range gtr.cfg.WebHook.RequiredHeaders {
 		if req.Header.Get(k) != string(v) {
@@ -156,7 +167,8 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		return
 	}
 
-	var td ptrace.Traces
+	// convert builds the spans of a completed run or job.
+	var convert func() (ptrace.Traces, error)
 	switch e := event.(type) {
 	case *github.WorkflowRunEvent:
 		if strings.ToLower(e.GetWorkflowRun().GetStatus()) != "completed" {
@@ -164,14 +176,14 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		td, err = gtr.handleWorkflowRun(e, p)
+		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowRun(e, p) }
 	case *github.WorkflowJobEvent:
 		if strings.ToLower(e.GetWorkflowJob().GetStatus()) != "completed" {
 			gtr.logger.Debug("workflow job not complete, skipping...", zap.String("status", e.GetWorkflowJob().GetStatus()))
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		td, err = gtr.handleWorkflowJob(e, p)
+		convert = func() (ptrace.Traces, error) { return gtr.handleWorkflowJob(e, p) }
 	case *github.PingEvent:
 		w.Header().Add("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -179,6 +191,19 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 	default:
 		gtr.logger.Sugar().Debugf("event type not supported", zap.String("event_type", eventType))
 		http.Error(w, "event type not supported", http.StatusBadRequest)
+		return
+	}
+
+	// Without a traces pipeline, no spans are built.
+	if gtr.traceConsumer == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	td, err := convert()
+	if err != nil {
+		gtr.logger.Error("failed to convert webhook to spans", zap.String("event_type", eventType), zap.Error(err))
+		http.Error(w, "failed to convert event", http.StatusInternalServerError)
 		return
 	}
 
@@ -192,6 +217,16 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 	}
 
 	gtr.obsrecv.EndTracesOp(ctx, "protobuf", td.SpanCount(), err)
+}
+
+// sendLogs sends CI/CD events to the logs pipeline, which must exist.
+func (gtr *githubTracesReceiver) sendLogs(ctx context.Context, ld plog.Logs) error {
+	ctx = gtr.obsrecv.StartLogsOp(ctx)
+	// The consumer owns the data once it has it.
+	count := ld.LogRecordCount()
+	err := gtr.logsConsumer.ConsumeLogs(ctx, ld)
+	gtr.obsrecv.EndLogsOp(ctx, "protobuf", count, err)
+	return err
 }
 
 // Simple healthcheck endpoint.
